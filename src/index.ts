@@ -14,7 +14,7 @@ export { parseProofOutput, XSS_PAYLOADS, SSRF_PAYLOADS, TRAVERSAL_PAYLOADS } fro
 export { buildSarif } from './report/sarif.js';
 export { assessConfidence, band } from './report/confidence.js';
 export { buildCoverage, type CoverageReport } from './report/coverage.js';
-export { renderReport, renderConfidence, renderCoverage } from './report/markdown.js';
+export { renderReport, renderSummary, renderConfidence, renderCoverage } from './report/markdown.js';
 export { renderHtml } from './report/html.js';
 export { maskSource, matchCode } from './util/lex.js';
 export { parseYaml, tryParseYaml } from './util/yaml.js';

@@ -29,7 +29,8 @@ SCAN OPTIONS
   --profile <id|path>     standards profile: ${listProfiles().join(' | ')} or a path to a profile JSON
                           (default: owasp-asvs)
   --out <dir>             output directory (default: ./sentinel-results/<repo-name>)
-  --format <list>         comma-separated: md,html,json,sarif (default: md,html,json,sarif)
+  --format <list>         comma-separated: md,html,json,sarif (default: md,html,json,sarif).
+                          REPORT.html is written on every run regardless
   --no-llm                skip the model-assisted pass (deterministic only)
   --no-proofs             skip generating and executing proof scripts
   --proof-sandbox <mode>  where proofs run: auto | container | host | off (default: auto).
@@ -41,6 +42,9 @@ SCAN OPTIONS
   --offline               skip anything needing network access (dependency advisories) and keep
                           the model pass on this machine or network: hosted APIs are refused,
                           and without --provider there is no model pass
+  --html-icons <mode>     REPORT.html icons: inline | cdn (default: inline). inline embeds the
+                          Burtson Icons and the page makes no request; cdn loads them from
+                          icons.burtson.ai (ignored with --offline)
   --provider <name>       model for the review pass: auto | bandit | anthropic | openai | ollama
                           (default: auto). ollama uses OLLAMA_HOST (default 127.0.0.1:11434)
   --model <id>            model id for --provider (ollama default: first installed model)
@@ -171,6 +175,12 @@ async function runScan(args: Args): Promise<number> {
     return 64;
   }
 
+  const htmlIcons = String(args.flags.get('html-icons') ?? 'inline');
+  if (htmlIcons !== 'inline' && htmlIcons !== 'cdn') {
+    process.stderr.write(`invalid --html-icons "${htmlIcons}" (expected inline, cdn)\n`);
+    return 64;
+  }
+
   const started = Date.now();
   const result = await scan({
     repo: repoPath,
@@ -184,6 +194,7 @@ async function runScan(args: Args): Promise<number> {
     model: args.flags.has('model') ? String(args.flags.get('model')) : undefined,
     proofImage: args.flags.has('proof-image') ? String(args.flags.get('proof-image')) : undefined,
     offline: Boolean(args.flags.get('offline')),
+    htmlIcons,
     noExternalScanners: Boolean(args.flags.get('no-external-scanners')),
     banditCli: args.flags.has('bandit-cli') ? String(args.flags.get('bandit-cli')) : undefined,
     maxReviewFiles: Number(args.flags.get('max-review-files') ?? 4),

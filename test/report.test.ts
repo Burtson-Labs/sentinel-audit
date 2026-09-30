@@ -2,8 +2,11 @@ import { describe, it, expect } from 'vitest';
 import { buildSarif } from '../src/report/sarif.js';
 import { assessConfidence, band } from '../src/report/confidence.js';
 import { buildCoverage } from '../src/report/coverage.js';
+import { createHash } from 'node:crypto';
 import { renderHtml } from '../src/report/html.js';
-import { renderReport, renderConfidence, renderCoverage } from '../src/report/markdown.js';
+import { ICONS } from '../src/report/icons.js';
+import { githubBase, sourceLink, verdictLines } from '../src/report/digest.js';
+import { renderReport, renderSummary, renderConfidence, renderCoverage } from '../src/report/markdown.js';
 import { loadProfile, listProfiles, validateProfile, controlsFor } from '../src/profile.js';
 import { matchesFilter, detectTestCommand } from '../src/fix/index.js';
 import { analyze } from '../src/analyze.js';
@@ -428,16 +431,12 @@ describe('renderers', () => {
     expect(renderCoverage(ctx(), buildCoverage(ctx(), [finding()]))).toContain('Explicitly not examined');
   });
 
-  it('html report is self-contained: no external requests of any kind', () => {
-    const c = assessConfidence(ctx(), [finding()], profile);
-    const html = renderHtml(ctx(), [finding()], profile, c);
-    expect(html).not.toMatch(/src\s*=\s*["']https?:/i);
-    expect(html).not.toMatch(/<link[^>]+href\s*=\s*["']https?:/i);
-    expect(html).not.toMatch(/@import\s+url\(/i);
-    expect(html).not.toMatch(/\bfetch\s*\(/);
-    expect(html).not.toMatch(/XMLHttpRequest|WebSocket|EventSource/);
-    expect(html).toContain('<svg class="icon"');
-    expect(html).toContain('aria-hidden="true"');
+  it('html report escapes finding text', () => {
+    const nasty = finding({ title: '<script>alert(1)</script>' });
+    const c = assessConfidence(ctx(), [nasty], profile);
+    const html = renderHtml(ctx(), [nasty], profile, c);
+    expect(html).not.toContain('<script>alert(1)</script>');
+    expect(html).toContain('&lt;script&gt;');
   });
 
   it('html report styles both colour schemes', () => {
@@ -446,14 +445,232 @@ describe('renderers', () => {
     expect(html).toContain('prefers-color-scheme: dark');
     expect(html).toContain('data-theme="dark"');
     expect(html).toContain('data-theme="light"');
+    expect(html).toContain('@media print');
+  });
+});
+
+describe('html report', () => {
+  const profile = loadProfile('owasp-asvs');
+  const proven = finding({
+    id: 'SEC-003',
+    status: 'proof-confirmed',
+    confidence: 0.99,
+    verification: {
+      ...finding().verification,
+      method: 'proof-executed',
+      state: 'proof-confirmed',
+      proof: {
+        path: 'proofs/SEC-003-webstorage.proof.mjs',
+        command: 'node proofs/SEC-003-webstorage.proof.mjs',
+        exitCode: 0,
+        durationMs: 40,
+        predicted: 'a credential lands in storage',
+        observed: 'it did',
+        verdict: 'vulnerable',
+        stdoutExcerpt: 'wrote localStorage[token]',
+        stderrExcerpt: '',
+      },
+    },
+  });
+  const refuted = finding({
+    id: 'SEC-004',
+    title: 'Raw HTML sink',
+    severity: 'Info',
+    status: 'refuted',
+    verification: { method: 'proof-executed', claimType: 'behavioral', performed: true, result: 'refuted', state: 'refuted', class: 'refuted', checks: [], notes: 'the renderer escaped every payload' },
+  });
+  const triaged = finding({
+    id: 'SECRET-002',
+    severity: 'Info',
+    status: 'triaged-out',
+    verification: { method: 'static-assertion', claimType: 'factual', performed: true, result: 'confirmed', state: 'triaged-out', class: 'triaged-out', checks: [], notes: 'suppressed' },
+    triage: { suppressed: true, reason: 'value is an env reference', evidenceCited: 'src/a.ts:1', by: 'heuristic' },
+  });
+  const low = finding({ id: 'QUA-001', severity: 'Low', title: 'Empty catch', confidence: 0.9 });
+  const all = [low, finding(), proven, refuted, triaged];
+  const gh = ctx({ recon: { ...ctx().recon, repoUrl: 'https://github.com/acme/widgets.git' } });
+  const render = (fs: Finding[] = all, c: ScanContext = gh, icons: 'cdn' | 'inline' = 'cdn'): string =>
+    renderHtml(c, fs, profile, assessConfidence(c, fs, profile), { icons, date: '2026-01-02', toolVersion: '9.9.9' });
+
+  it('puts the answer first: verdict, counts, fix-first, then findings, refuted, triaged', () => {
+    const html = render();
+    const order = ['class="verdict', 'Verification</h2>', 'id="fix-first"', 'id="findings"', 'id="refuted"', 'id="triaged"', 'id="details"'].map((m) => html.indexOf(m));
+    expect(order.every((i) => i >= 0)).toBe(true);
+    expect([...order].sort((a, b) => a - b)).toEqual(order);
+    expect(html).toContain('Gate: ');
+    expect(html).toContain('2026-01-02');
+    expect(html).toContain('Sentinel Audit 9.9.9');
   });
 
-  it('html report escapes finding text', () => {
-    const nasty = finding({ title: '<script>alert(1)</script>' });
-    const c = assessConfidence(ctx(), [nasty], profile);
-    const html = renderHtml(ctx(), [nasty], profile, c);
-    expect(html).not.toContain('<script>alert(1)</script>');
-    expect(html).toContain('&lt;script&gt;');
+  it('counts every verification status and live severities', () => {
+    const html = render();
+    for (const label of ['Proof-confirmed', 'Pattern-confirmed', 'Plausible', 'Refuted', 'Triaged out']) expect(html).toContain(`<span class="lbl">${label}</span>`);
+    // the refuted Info finding is not a live Info finding
+    expect(html).toMatch(/<span class="lbl">Info <span class="small">context<\/span><\/span><span class="n">0<\/span>/);
+    expect(html).toMatch(/aria-label="Findings by verification status: Proof-confirmed 1, Pattern-confirmed 2, Refuted 1, Triaged out 1"/);
+  });
+
+  it('ranks fix-first by severity times verification strength, and leaves out Info', () => {
+    const html = render();
+    const list = html.slice(html.indexOf('class="fixlist"'), html.indexOf('</ol>'));
+    const ids = [...list.matchAll(/<span class="id">([^<]+)<\/span>/g)].map((m) => m[1]);
+    expect(ids).toEqual(['SEC-003', 'SEC-001', 'QUA-001']);
+  });
+
+  it('keeps refuted and triaged-out findings, de-emphasised, in their own sections', () => {
+    const html = render();
+    const refutedSection = html.slice(html.indexOf('id="refuted"'), html.indexOf('id="triaged"'));
+    expect(refutedSection).toContain('id="f-SEC-004"');
+    expect(refutedSection).toContain('finding st-refuted dim');
+    expect(refutedSection).toContain('Why it was refuted');
+    const triagedSection = html.slice(html.indexOf('id="triaged"'), html.indexOf('id="details"'));
+    expect(triagedSection).toContain('value is an env reference');
+    const cards = html.slice(html.indexOf('id="cards"'), html.indexOf('id="refuted"'));
+    expect(cards).not.toContain('f-SEC-004');
+    expect(cards).not.toContain('f-SECRET-002');
+  });
+
+  it('collapses the long parts of a finding and shows the proof with how to re-run it', () => {
+    const html = render();
+    const card = html.slice(html.indexOf('id="f-SEC-003"'), html.indexOf('</article>', html.indexOf('id="f-SEC-003"')));
+    expect(card).toContain('What this means');
+    expect(card).toMatch(/<details>\s*<summary>.*How it was checked/);
+    expect(card).toContain('Fix plan');
+    expect(card).toContain('proofs/SEC-003-webstorage.proof.mjs');
+    expect(card).toContain('Re-run from the report directory: <code>node proofs/SEC-003-webstorage.proof.mjs</code>');
+    expect(card).not.toMatch(/<details open/);
+  });
+
+  it('links file:line to GitHub at the scanned commit when the remote is GitHub', () => {
+    const html = render();
+    expect(html).toContain(`href="https://github.com/acme/widgets/blob/${'a'.repeat(40)}/src/auth.ts#L43"`);
+    expect(html).toContain(`href="https://github.com/acme/widgets/commit/${'a'.repeat(40)}"`);
+    const plain = render(all, ctx());
+    expect(plain).not.toContain('/blob/');
+    expect(plain).toContain('<code>src/auth.ts:43</code>');
+  });
+
+  it('--html-icons cdn: uses only Burtson icons from icons.burtson.ai, and makes no other request', () => {
+    const html = render();
+    const urls = [...html.matchAll(/url\("([^"]+)"\)/g)].map((m) => m[1]!);
+    expect(urls.length).toBe(Object.keys(ICONS).length);
+    for (const u of urls) expect(u).toMatch(/^https:\/\/icons\.burtson\.ai\/svg\/[a-z-]+\.svg$/);
+    const used = new Set([...html.matchAll(/class="ic ic-([a-z-]+)"/g)].map((m) => m[1]!));
+    for (const name of used) expect(Object.keys(ICONS)).toContain(name);
+    expect(html).not.toMatch(/src\s*=\s*["']https?:/i);
+    expect(html).not.toMatch(/<link[^>]+href/i);
+    expect(html).not.toMatch(/@import/i);
+    expect(html).not.toMatch(/\bfetch\s*\(|XMLHttpRequest|WebSocket|EventSource|sendBeacon/);
+    expect(html).toContain("img-src https://icons.burtson.ai;");
+    // every icon is decorative and sits next to text
+    expect(html).not.toMatch(/class="ic [^"]+"(?! aria-hidden="true")/);
+  });
+
+  it('by default embeds the icons and makes no network request at all', () => {
+    const html = renderHtml(gh, all, profile, assessConfidence(gh, all, profile));
+    expect(html).not.toMatch(/url\("https?:/);
+    expect(html).toContain('url("data:image/svg+xml,');
+    expect(html).toContain("img-src data:;");
+    expect(html).toContain('This page makes no network requests.');
+    // the only absolute URLs left are ordinary links the reader may follow
+    const nonLink = html.replace(/href="https:\/\/github\.com\/[^"]+"/g, '').replace(/https:\/\/github\.com\/acme\/widgets/g, '');
+    expect(nonLink).not.toMatch(/https?:\/\/(?!www\.w3\.org\/2000\/svg)/);
+  });
+
+  it('pins its one script by hash in a Content-Security-Policy', () => {
+    const html = render();
+    const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]!);
+    expect(scripts).toHaveLength(1);
+    const hash = createHash('sha256').update(scripts[0]!).digest('base64');
+    expect(html).toContain(`script-src &#39;sha256-${hash}&#39;`);
+    expect(html).toContain("default-src &#39;none&#39;");
+  });
+
+  it('escapes every value that came from the audited repository or a model', () => {
+    const x = '"><img src=x onerror=alert(1)>';
+    const hostile = finding({
+      id: 'SEC-009',
+      title: `t${x}`,
+      evidence: `e${x}`,
+      whyThisMatters: `w${x}`,
+      recommendation: `r${x}`,
+      affectedArea: `a${x}`,
+      standardMapping: `s${x}`,
+      suggestedLabels: [`l${x}`],
+      acceptanceCriteria: [`c${x}`],
+      notes: [`n${x}`],
+      locations: [{ file: `src/${x}.ts`, startLine: 1 }],
+      standards: { profile: 'owasp-asvs', controls: [{ id: `ctl${x}`, title: `ct${x}`, url: 'javascript:alert(1)' }], cwe: [], owasp: [] },
+      fixPlan: { ...finding().fixPlan, strategy: `st${x}`, files: [{ path: `p${x}`, change: `ch${x}` }] },
+      verification: {
+        ...finding().verification,
+        notes: `vn${x}`,
+        checks: [{ description: `d${x}`, outcome: 'pass', detail: `dt${x}` }],
+        proof: { path: `pp${x}`, command: `cmd${x}`, exitCode: 0, durationMs: 1, predicted: `pr${x}`, observed: `ob${x}`, verdict: 'vulnerable', sandbox: `sb${x}`, stdoutExcerpt: `so${x}`, stderrExcerpt: '' },
+      },
+    });
+    const evil = ctx({
+      root: `/r/${x}`,
+      recon: { ...ctx().recon, repoUrl: `https://github.com/acme/w.git${x}`, branch: `b${x}`, commitSha: `c${x}`, frameworks: [`f${x}`] },
+      llm: { provider: 'none', available: false, note: `llm${x}`, calls: 0, failures: 0 },
+      proofs: { sandbox: 'off', note: `pf${x}` },
+    });
+    const html = renderHtml(evil, [hostile], profile, assessConfidence(evil, [hostile], profile));
+    expect(html).not.toContain('<img');
+    // no real tag carries an event handler (escaped text may mention one)
+    expect(/<[^>]*\son[a-z]+\s*=/i.exec(html)?.[0]).toBeUndefined();
+    expect(html).not.toContain('javascript:');
+    expect(html).not.toContain('href="https://github.com/acme/w'); // the malformed remote gets no links
+    expect(html).toContain('&quot;&gt;&lt;img src=x onerror=alert(1)&gt;');
+  });
+});
+
+describe('report digest helpers', () => {
+  it('builds GitHub links only from a strictly parsed remote', () => {
+    const sha = 'b'.repeat(40);
+    expect(githubBase('https://github.com/acme/widgets.git')).toBe('https://github.com/acme/widgets');
+    expect(githubBase('git@github.com:acme/widgets.git')).toBe('https://github.com/acme/widgets');
+    expect(githubBase('https://gitlab.com/acme/widgets.git')).toBeNull();
+    expect(githubBase('https://github.com.evil.example/acme/widgets')).toBeNull();
+    expect(githubBase('https://github.com/acme/widgets/../../x')).toBeNull();
+    expect(sourceLink('https://github.com/acme/widgets', sha, 'src/a b.ts', 3)).toBe(`https://github.com/acme/widgets/blob/${sha}/src/a%20b.ts#L3`);
+    expect(sourceLink('https://github.com/acme/widgets', sha, '../etc/passwd', 3)).toBeNull();
+    expect(sourceLink('https://github.com/acme/widgets', 'not-a-sha', 'src/a.ts', 3)).toBeNull();
+  });
+
+  it('drops the gate prefix the verdict heading already states', () => {
+    expect(verdictLines(['**Gate: block.** 1 blocker', '**Depth:** rules'])).toEqual(['1 blocker', '**Depth:** rules']);
+  });
+});
+
+describe('markdown digest', () => {
+  const profile = loadProfile('owasp-asvs');
+
+  it('REPORT.md opens with the summary: gate, counts, fix-first, before any finding', () => {
+    const fs = [finding(), finding({ id: 'QUA-001', severity: 'Low', title: 'Empty catch' })];
+    const md = renderReport(ctx(), fs, profile, assessConfidence(ctx(), fs, profile));
+    const at = (m: string): number => md.indexOf(m);
+    expect(at('**Gate: ')).toBeGreaterThan(0);
+    expect(at('| Verification | Count | Meaning |')).toBeGreaterThan(at('**Gate: '));
+    expect(at('### Fix first')).toBeGreaterThan(at('| Verification'));
+    expect(at('# Findings')).toBeGreaterThan(at('### Fix first'));
+    expect(md).toContain('| 1 | **SEC-001** Token in web storage | High | Pattern-confirmed | `src/auth.ts:43` |');
+  });
+
+  it('collapses verification, fix plan and standards in <details>, with blank lines GitHub needs', () => {
+    const md = renderReport(ctx(), [finding()], profile, assessConfidence(ctx(), [finding()], profile));
+    expect(md).toContain('<details><summary>Verification and proof</summary>\n\n');
+    expect(md).toContain('<details><summary>Fix plan</summary>\n\n');
+    expect(md).toContain('**What this means:** readable by any script in the origin');
+  });
+
+  it('SUMMARY.md stands alone for the job summary', () => {
+    const sum = renderSummary(ctx(), [finding()], profile, assessConfidence(ctx(), [finding()], profile));
+    expect(sum.startsWith('## Sentinel audit: demo')).toBe(true);
+    expect(sum).toContain('| Live findings | Blocker | High | Medium | Low | Info |');
+    expect(sum).toContain('| by severity | 0 | 1 | 0 | 0 | 0 |');
+    expect(sum).toContain('REPORT.html');
+    expect(sum.split('\n').length).toBeLessThan(40);
   });
 });
 

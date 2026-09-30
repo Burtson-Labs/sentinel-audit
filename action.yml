@@ -62,6 +62,9 @@ outputs:
   report:
     description: Path to REPORT.md.
     value: ${{ steps.scan.outputs.report }}
+  html:
+    description: Path to REPORT.html, the self-contained page written on every run.
+    value: ${{ steps.scan.outputs.html }}
 
 runs:
   using: composite
@@ -100,7 +103,12 @@ runs:
         echo "exit-code=$code" >> "$GITHUB_OUTPUT"
         echo "sarif=$SENTINEL_OUT/report.sarif" >> "$GITHUB_OUTPUT"
         echo "report=$SENTINEL_OUT/REPORT.md" >> "$GITHUB_OUTPUT"
-        if [ -f "$SENTINEL_OUT/findings/index.json" ]; then
+        echo "html=$SENTINEL_OUT/REPORT.html" >> "$GITHUB_OUTPUT"
+        # SUMMARY.md (0.3.0+) is the report's own digest: gate, counts, what to
+        # fix first. Older CLIs, or a format list without md, get the counts.
+        if [ -f "$SENTINEL_OUT/SUMMARY.md" ]; then
+          cat "$SENTINEL_OUT/SUMMARY.md" >> "$GITHUB_STEP_SUMMARY" || true
+        elif [ -f "$SENTINEL_OUT/findings/index.json" ]; then
           node -e "
             const d = require(require('path').resolve(process.env.SENTINEL_OUT, 'findings/index.json'));
             const rows = Object.entries(d.counts ?? {}).map(([k, v]) => '| ' + k + ' | ' + v + ' |');

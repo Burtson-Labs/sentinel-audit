@@ -12,7 +12,7 @@ import { detectProvider, type ProviderChoice } from './llm/client.js';
 import { runLlmPasses, applyLlmResults } from './llm/passes.js';
 import { assessConfidence } from './report/confidence.js';
 import { buildCoverage } from './report/coverage.js';
-import { renderReport, renderConfidence, renderCoverage } from './report/markdown.js';
+import { renderReport, renderSummary, renderConfidence, renderCoverage } from './report/markdown.js';
 import { renderHtml } from './report/html.js';
 import { buildSarif } from './report/sarif.js';
 import { validateFindings, scoreConfidence, isConfirmed } from './schema.js';
@@ -21,7 +21,7 @@ import { ensureDir, writeFileEnsured, exists } from './util/fsx.js';
 import type { ConfidenceAssessment, Finding, ScanContext } from './types.js';
 import type { ValidationIssue } from './schema.js';
 
-export const TOOL_VERSION = '0.2.3';
+export const TOOL_VERSION = '0.3.0';
 
 export type OutputFormat = 'md' | 'html' | 'json' | 'sarif';
 
@@ -43,6 +43,11 @@ export interface ScanOptions {
   proofImage?: string;
   /** Skip network-dependent collectors, and keep the model pass local. */
   offline?: boolean;
+  /**
+   * REPORT.html icons: embedded (default; the page makes no request) or loaded
+   * from icons.burtson.ai. `offline` always embeds.
+   */
+  htmlIcons?: 'inline' | 'cdn';
   /** Model provider for the review pass (default: auto-detect). */
   provider?: ProviderChoice;
   /** Model id for the provider. */
@@ -245,12 +250,16 @@ export async function scan(options: ScanOptions): Promise<ScanResult> {
   }
   if (options.formats.includes('md')) {
     write('REPORT.md', renderReport(ctx, findings, profile, confidence));
+    write('SUMMARY.md', renderSummary(ctx, findings, profile, confidence));
     write('CONFIDENCE.md', renderConfidence(ctx, confidence, profile));
     write('COVERAGE.md', renderCoverage(ctx, coverage));
   }
-  if (options.formats.includes('html')) {
-    write('REPORT.html', renderHtml(ctx, findings, profile, confidence));
-  }
+  // The HTML page is written on every run, whatever --format says: it is the
+  // one artefact meant for a person to open first. `html` in --format is
+  // accepted and changes nothing. Icons are embedded unless the caller opted
+  // into the CDN, so by default the page makes no request at all.
+  const icons = options.htmlIcons === 'cdn' && !options.offline ? 'cdn' : 'inline';
+  write('REPORT.html', renderHtml(ctx, findings, profile, confidence, { icons, toolVersion: TOOL_VERSION }));
   if (options.formats.includes('sarif')) {
     write('report.sarif', buildSarif(ctx, findings, { toolVersion: TOOL_VERSION }));
   }

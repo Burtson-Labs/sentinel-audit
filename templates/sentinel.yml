@@ -74,7 +74,11 @@ jobs:
       - name: Summarise
         if: always()
         run: |
-          if [ -f sentinel-results/findings/index.json ]; then
+          # SUMMARY.md is the report's digest: gate, counts, what to fix first.
+          # REPORT.html in the artefact set above is the full report.
+          if [ -f sentinel-results/SUMMARY.md ]; then
+            cat sentinel-results/SUMMARY.md >> "$GITHUB_STEP_SUMMARY"
+          elif [ -f sentinel-results/findings/index.json ]; then
             node -e "
               const d = require('./sentinel-results/findings/index.json');
               const c = d.counts;

@@ -97,8 +97,9 @@ than run them on your machine, and the report says so. See
 
 | File | What it is |
 |---|---|
-| `REPORT.md` | Findings with evidence, verification record, standards mapping and a fix plan each |
-| `REPORT.html` | Self-contained page, dark/light, filterable by status. No network requests at all |
+| `REPORT.html` | Written on every run. One self-contained page: the gate verdict, counts by verification status and severity, what to fix first, then each finding with its plain-language impact, `file:line` links (to GitHub at the scanned commit when the remote is GitHub), and verification, proof and fix plan behind a click. Refuted and triaged-out findings keep their own sections. Filter by status or severity, sort, light/dark, prints with everything expanded. No network requests (see `--html-icons`) |
+| `SUMMARY.md` | The digest alone: gate, counts, what to fix first. The GitHub Action writes it to the job summary |
+| `REPORT.md` | The same order in markdown: summary first, then findings with verification, proof and fix plan in collapsible sections |
 | `findings/*.json` | One file per finding. Superset of the common consultant finding schema — see below |
 | `findings/index.json` | Manifest with counts, provenance, and the schema-validation result |
 | `report.sarif` | SARIF 2.1.0 for GitHub code scanning. Refuted findings travel as `suppressions`, not deletions |
@@ -185,13 +186,15 @@ sentinel init-workflow           # write .github/workflows/sentinel.yml
 ```
 --profile <id|path>     owasp-asvs | cwe-top-25 | generic-enterprise | ./my-profile.json
 --out <dir>             default ./sentinel-results/<repo-name>
---format <list>         md,html,json,sarif
+--format <list>         md,html,json,sarif (REPORT.html is written regardless)
 --no-llm                deterministic only
 --no-proofs             skip generating and executing proof scripts
 --proof-sandbox <mode>  auto | container | host | off (default auto: container, or skip)
 --proof-image <image>   container image for proofs, Node 22.18+ (default node:24-alpine)
 --offline               no network: skip dependency advisories, and keep the model pass on
                         this machine or network (hosted APIs refused; needs --provider)
+--html-icons <mode>     inline | cdn (default inline): embed the Burtson Icons in REPORT.html,
+                        or load them from icons.burtson.ai (--offline always embeds)
 --provider <name>       auto | bandit | anthropic | openai | ollama (default auto)
 --model <id>            model for --provider (ollama default: first local model)
 --bandit-cli <path>     path to the coding/review agent entrypoint
@@ -399,8 +402,8 @@ steps:
 ```
 
 The action runs the npm release whose version matches the action ref, uploads
-SARIF to code scanning, writes the counts to the job summary, and exposes
-`exit-code`, `sarif` and `report` outputs. The model pass is off (`args: --no-llm`)
+SARIF to code scanning, writes `SUMMARY.md` (gate, counts, what to fix first) to
+the job summary, and exposes `exit-code`, `sarif`, `report` and `html` outputs. The model pass is off (`args: --no-llm`)
 unless you pass provider arguments. Sentinel's own CI runs through this action.
 
 Or write the equivalent workflow file into your repository:
@@ -410,7 +413,7 @@ sentinel init-workflow   # writes .github/workflows/sentinel.yml
 ```
 
 Scans on pull requests and weekly, uploads SARIF to code scanning, publishes the
-full artefact set, writes a summary table to the job summary, and re-asserts the
+full artefact set (open `REPORT.html` from it), writes `SUMMARY.md` to the job summary, and re-asserts the
 gate after the upload so a blocked gate actually fails the check.
 
 ## Standards profiles

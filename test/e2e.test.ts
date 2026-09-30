@@ -176,6 +176,8 @@ describe('end-to-end scan of a synthetic repository', () => {
   it('falls back to pattern-confirmed when no proof could run — same rule, weaker claim', async () => {
     const out4 = mkdtempSync(join(tmpdir(), 'sentinel-e2e-out4-'));
     const noProofs = await scan({ repo, outDir: out4, profile: 'owasp-asvs', formats: ['json'], noLlm: true, offline: true, noProofs: true });
+    // the HTML page is written on every run, whatever --format asked for
+    expect(existsSync(join(out4, 'REPORT.html'))).toBe(true);
     const f = noProofs.findings.find((x) => x.ruleId === 'SEC-TOKEN-WEBSTORAGE')!;
     expect(f.status).toBe('pattern-confirmed');
     expect(f.verification.class).toBe('confirmed');
@@ -263,7 +265,7 @@ describe('end-to-end scan of a synthetic repository', () => {
     expect(conf).toMatch(/Pattern-confirmed \(the construct re-matched/);
     expect(conf).toMatch(/Proven-by-execution share/);
     const html = readFileSync(join(out, 'REPORT.html'), 'utf8');
-    expect(html).toContain('data-filter="pattern-confirmed"');
+    expect(html).toContain('data-filter-status="pattern-confirmed"');
     expect(html).toContain('data-status="pattern-confirmed"');
     const sarif = JSON.parse(readFileSync(join(out, 'report.sarif'), 'utf8')) as {
       runs: Array<{ properties: { sentinel: { counts: Record<string, number> } }; results: Array<{ properties: { sentinel: { status: string; statusClass: string } } }> }>;

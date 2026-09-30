@@ -1,8 +1,21 @@
-import type { ConfidenceAssessment, Finding, ScanContext, Severity } from '../types.js';
+import type { ConfidenceAssessment, Finding, ScanContext } from '../types.js';
 import type { Profile } from '../profile.js';
 import type { CoverageReport } from './coverage.js';
 import { band } from './confidence.js';
 import { isConfirmed, isPatternConfirmed, isProofConfirmed } from '../schema.js';
+import {
+  SEVERITY_ORDER,
+  STATUS_LABEL,
+  STATUS_MEANING,
+  STATUS_ORDER,
+  bySeverity,
+  countBySeverity,
+  countByStatus,
+  fixFirst,
+  isLive,
+  repoName,
+  verdictLines,
+} from './digest.js';
 
 /**
  * Markdown renderers. Three documents, matching what a reader of a
@@ -18,75 +31,112 @@ const STATUS_MARK: Record<Finding['status'], string> = {
   'triaged-out': 'TRIAGED OUT',
 };
 
-const SEVERITY_ORDER: Severity[] = ['Blocker', 'High', 'Medium', 'Low', 'Info'];
+/**
+ * The digest: verdict, counts, what to fix first. It opens REPORT.md and is
+ * written on its own as SUMMARY.md, which the GitHub Action puts in the job
+ * summary. Short enough to read in a PR check; everything else is one click on.
+ */
+export function renderSummary(ctx: ScanContext, findings: Finding[], profile: Profile, confidence: ConfidenceAssessment, opts: { heading?: boolean } = {}): string {
+  const out: string[] = [];
+  const byStatus = countByStatus(findings);
+  const bySev = countBySeverity(findings);
+  const first = fixFirst(findings);
+  if (opts.heading !== false) {
+    out.push(`## Sentinel audit: ${repoName(ctx)}`);
+    out.push('');
+    out.push(`\`${ctx.recon.commitSha.slice(0, 12)}\` on \`${ctx.recon.branch}\` · ${profile.title} · ${new Date().toISOString().slice(0, 10)}`);
+    out.push('');
+  }
+  out.push(`**Gate: ${GATE_LABEL[confidence.gateDecision]}.**`);
+  out.push('');
+  for (const b of verdictLines(confidence.bottomLine)) out.push(`- ${b}`);
+  out.push('');
+  out.push('| Verification | Count | Meaning |');
+  out.push('|---|---:|---|');
+  for (const s of STATUS_ORDER) out.push(`| ${STATUS_LABEL[s]} | ${byStatus[s]} | ${STATUS_MEANING[s]} |`);
+  out.push('');
+  out.push(`| Live findings | ${SEVERITY_ORDER.join(' | ')} |`);
+  out.push(`|---|${SEVERITY_ORDER.map(() => '---:').join('|')}|`);
+  out.push(`| by severity | ${SEVERITY_ORDER.map((s) => bySev[s]).join(' | ')} |`);
+  out.push('');
+  out.push('### Fix first');
+  out.push('');
+  if (first.length === 0) {
+    out.push('No live finding above Info.');
+  } else {
+    out.push('Ranked by severity and by how strongly each finding was verified.');
+    out.push('');
+    out.push('| # | Finding | Severity | Verification | Where |');
+    out.push('|---:|---|---|---|---|');
+    first.forEach((f, i) => {
+      const loc = f.locations[0];
+      out.push(`| ${i + 1} | **${f.id}** ${esc(f.title)} | ${f.severity} | ${STATUS_LABEL[f.status]} | ${loc ? `\`${esc(loc.file)}:${loc.startLine}\`` : ''} |`);
+    });
+  }
+  out.push('');
+  out.push('Full report: `REPORT.html` (open it in a browser) and `REPORT.md`, in the scan output directory.');
+  out.push('');
+  return `${out.join('\n')}\n`;
+}
+
+const GATE_LABEL: Record<ConfidenceAssessment['gateDecision'], string> = {
+  block: 'blocked',
+  'pass-with-conditions': 'passes with conditions',
+  pass: 'passes',
+};
 
 export function renderReport(ctx: ScanContext, findings: Finding[], profile: Profile, confidence: ConfidenceAssessment): string {
-  const live = findings.filter((f) => f.status !== 'refuted' && f.status !== 'triaged-out');
+  const live = findings.filter(isLive);
   const proofConfirmed = findings.filter((f) => isProofConfirmed(f));
   const patternConfirmed = findings.filter((f) => isPatternConfirmed(f));
   const refuted = findings.filter((f) => f.status === 'refuted');
   const triaged = findings.filter((f) => f.status === 'triaged-out');
   const out: string[] = [];
 
-  out.push(`# Repository audit — ${repoName(ctx)}`);
+  out.push(`# Repository audit: ${repoName(ctx)}`);
   out.push('');
   out.push(`**Tool:** sentinel-audit · **Profile:** ${profile.title} (\`${profile.id}\`) · **Date:** ${new Date().toISOString().slice(0, 10)}`);
   out.push(`**Commit:** \`${ctx.recon.commitSha}\` on \`${ctx.recon.branch}\` · **Repository:** ${ctx.recon.repoUrl}`);
   out.push('');
 
-  // ---- the headline table ------------------------------------------------
-  out.push('## Verification summary');
+  // ---- the answer first --------------------------------------------------
+  out.push('## Summary');
   out.push('');
-  out.push('Every finding below carries a verification record, and the two ways a check can agree are reported separately on purpose. **Proof-confirmed** means a generated script ran against the real code and demonstrated the behaviour. **Pattern-confirmed** means the construct was re-read from disk and re-matched — the pattern is really there, but nothing showed it being exploited. Findings that did not survive checking are kept as **refuted** rather than deleted.');
+  out.push(renderSummary(ctx, findings, profile, confidence, { heading: false }).trimEnd());
   out.push('');
-  out.push('| Status | Count | What it means |');
-  out.push('|---|---:|---|');
-  out.push(`| Proof-confirmed | ${proofConfirmed.length} | an executed proof exercised the real code and demonstrated the behaviour |`);
-  out.push(`| Pattern-confirmed | ${patternConfirmed.length} | a static assertion re-matched: the pattern exists, exploitability is unproven |`);
-  out.push(`| Plausible | ${findings.filter((f) => f.status === 'plausible').length} | reasoned from the code; no executed check established it |`);
-  out.push(`| Refuted | ${refuted.length} | an executed check disproved the claim — listed, not hidden |`);
-  out.push(`| Triaged out | ${triaged.length} | dismissed as noise, with the reason and a cited location |`);
+  out.push(`<details><summary>Gate rule and how to read the statuses</summary>`);
   out.push('');
   out.push(`**Gate decision: ${confidence.gateDecision.toUpperCase()}** — ${confidence.gateReason}`);
   out.push('');
-
-  out.push('| Severity | Live findings |');
-  out.push('|---|---:|');
-  for (const sev of SEVERITY_ORDER) {
-    const n = live.filter((f) => f.severity === sev).length;
-    if (n > 0) out.push(`| ${sev} | ${n} |`);
-  }
+  out.push('Every finding carries a verification record, and the two ways a check can agree are reported separately on purpose. **Proof-confirmed** means a generated script ran against the real code and demonstrated the behaviour. **Pattern-confirmed** means the construct was re-read from disk and re-matched: the pattern is really there, but nothing showed it being exploited. Findings that did not survive checking are kept as **refuted** rather than deleted.');
+  out.push('');
+  out.push('**Severity**: Blocker, do not release. High, fix before the next release. Medium, schedule. Low, hygiene. Info, context.');
+  out.push('');
+  out.push('**Effort**: S, under a day. M, a few days. L, one to two weeks. XL, more than two weeks.');
+  out.push('');
+  out.push('**Verification method**: `proof-executed`, a generated script exercised the real code. `static-assertion`, the artefact was re-read from disk and the claim re-established. `tool-output`, a third-party scanner reported it. `code-read`, reasoning only.');
+  out.push('');
+  out.push('</details>');
   out.push('');
 
   // ---- recon -------------------------------------------------------------
-  out.push('## Repository reconnaissance');
+  out.push('<details><summary>What was scanned</summary>');
   out.push('');
-  out.push(`- **Languages:** ${ctx.recon.languages.slice(0, 6).map((l) => `${l.language} (${l.files} files, ${l.loc.toLocaleString()} LOC)`).join(', ') || 'none detected'}`);
+  out.push(`- **Languages:** ${ctx.recon.languages.slice(0, 6).map((l) => `${l.language} (${l.files} files, ${l.loc.toLocaleString('en-US')} LOC)`).join(', ') || 'none detected'}`);
   out.push(`- **Frameworks/tooling:** ${ctx.recon.frameworks.join(', ') || 'none detected'}`);
   out.push(`- **Package manager:** ${ctx.recon.packageManager} · lockfiles: ${ctx.deps.lockfiles.join(', ') || 'none'}`);
-  out.push(`- **Size:** ${ctx.recon.totalFiles.toLocaleString()} files, ${ctx.recon.totalLoc.toLocaleString()} LOC`);
+  out.push(`- **Size:** ${ctx.recon.totalFiles.toLocaleString('en-US')} files, ${ctx.recon.totalLoc.toLocaleString('en-US')} LOC`);
   out.push(`- **Tests:** ${ctx.recon.testFileCount} test module(s) against ${ctx.recon.sourceFileCount} source module(s) (ratio ${ctx.recon.testToSourceRatio})`);
   out.push(`- **TypeScript strict:** ${ctx.recon.tsStrict === null ? 'not determined' : String(ctx.recon.tsStrict)}`);
   out.push(`- **Dependencies:** ${ctx.deps.total} installed, ${ctx.deps.direct} declared direct, ${ctx.deps.advisories.length} advisory record(s)`);
   out.push(`- **CI:** ${ctx.ci.workflows.length} workflow(s)${ctx.ci.workflows.length > 0 ? ` — ${ctx.ci.workflows.map((w) => w.file.replace('.github/workflows/', '')).join(', ')}` : ''}`);
   out.push(`- **Containers:** ${ctx.docker.files.length} Dockerfile(s)`);
   if (ctx.recon.largestFiles.length > 0) {
-    out.push(`- **Largest modules:** ${ctx.recon.largestFiles.slice(0, 5).map((f) => `${f.file} (${f.loc.toLocaleString()} LOC)`).join(', ')}`);
+    out.push(`- **Largest modules:** ${ctx.recon.largestFiles.slice(0, 5).map((f) => `${f.file} (${f.loc.toLocaleString('en-US')} LOC)`).join(', ')}`);
   }
+  out.push(`- **Analysis depth:** ${ctx.llm.available ? `deterministic collectors + lexical rules + model-assisted review (${ctx.llm.calls} call(s))` : 'deterministic collectors + lexical rules only — the model pass did not run'}. See COVERAGE.md.`);
   out.push('');
-  out.push(`**Analysis depth:** ${ctx.llm.available ? `deterministic collectors + lexical rules + model-assisted review (${ctx.llm.calls} call(s))` : 'deterministic collectors + lexical rules only — the model pass did not run'}. See COVERAGE.md.`);
-  out.push('');
-
-  // ---- severity legend ---------------------------------------------------
-  out.push('## Legend');
-  out.push('');
-  out.push('**Severity** — Blocker: do not release. High: fix before the next release. Medium: schedule. Low: hygiene. Info: context.');
-  out.push('');
-  out.push('**Effort** — S: under a day. M: a few days. L: one to two weeks. XL: more than two weeks.');
-  out.push('');
-  out.push('**Verification method** — `proof-executed`: a generated script exercised the real code. `static-assertion`: the artefact was re-read from disk and the claim re-established. `tool-output`: a third-party scanner reported it. `code-read`: reasoning only.');
-  out.push('');
-  out.push('**Status** — `proof-confirmed`: an executed proof demonstrated the behaviour. `pattern-confirmed`: the construct re-matched on disk, so the pattern exists but exploitability is unproven. `plausible`: reasoned only. `refuted`: an executed check disproved it. `triaged-out`: dismissed as noise, with a reason.');
+  out.push('</details>');
   out.push('');
 
   // ---- findings ----------------------------------------------------------
@@ -268,17 +318,30 @@ export function renderReport(ctx: ScanContext, findings: Finding[], profile: Pro
 
 function renderFinding(f: Finding): string {
   const out: string[] = [];
+  const live = isLive(f);
   out.push(`### ${f.id} — ${f.title}`);
   out.push('');
-  out.push(`**${STATUS_MARK[f.status]}** · ${f.severity} · ${f.type} · confidence ${f.confidence.toFixed(2)} · effort ${f.effortEstimate} · area ${f.affectedArea}`);
+  out.push(`**${STATUS_MARK[f.status]}** · ${f.severity} · ${f.type} · confidence ${f.confidence.toFixed(2)} · effort ${f.effortEstimate} · area ${f.affectedArea}${f.fixPlan.agentExecutable ? ' · agent-fixable' : ''}`);
   out.push('');
-  out.push(`**Labels:** ${f.suggestedLabels.map((l) => `\`${l}\``).join(' ')}`);
-  out.push('');
+  if (f.locations.length > 0) {
+    const shown = f.locations.slice(0, 6).map((l) => `\`${esc(l.file)}:${l.startLine}\``);
+    out.push(`**Where:** ${shown.join(', ')}${f.locations.length > 6 ? ` (+${f.locations.length - 6} more)` : ''}`);
+    out.push('');
+  }
+  if (live) {
+    out.push(`**What this means:** ${f.whyThisMatters}`);
+    out.push('');
+  } else if (f.status === 'refuted') {
+    out.push(`**Why it was refuted:** ${esc(f.verification.notes)}`);
+    out.push('');
+  }
   out.push('**Evidence**');
   out.push('');
   out.push(f.evidence);
   out.push('');
 
+  out.push('<details><summary>Verification and proof</summary>');
+  out.push('');
   out.push('**Verification**');
   out.push('');
   out.push(`- Method: \`${f.verification.method}\` · claim type: \`${f.verification.claimType}\` · result: \`${f.verification.result}\``);
@@ -288,55 +351,64 @@ function renderFinding(f: Finding): string {
   }
   if (f.verification.proof) {
     const p = f.verification.proof;
-    out.push(`- **Proof:** \`${p.command}\` → verdict \`${p.verdict}\` in ${p.durationMs}ms (exit ${p.exitCode})`);
+    out.push(`- **Proof:** \`${p.path}\` → verdict \`${p.verdict}\` in ${p.durationMs}ms (exit ${p.exitCode})`);
+    out.push(`  - Re-run from the report directory: \`${p.command}\``);
     out.push(`  - Predicted: ${esc(p.predicted)}`);
     out.push(`  - Observed: ${esc(p.observed)}`);
     if (p.stdoutExcerpt) out.push(`  - Output: \`${esc(truncate(p.stdoutExcerpt, 600))}\``);
   }
   out.push(`- Notes: ${esc(f.verification.notes)}`);
   out.push('');
-
-  out.push('**Why this matters**');
+  out.push('</details>');
   out.push('');
-  out.push(f.whyThisMatters);
+
+  if (live) {
+    out.push('<details><summary>Fix plan</summary>');
+    out.push('');
+    out.push('**Recommendation**');
+    out.push('');
+    out.push(f.recommendation);
+    out.push('');
+    out.push('**Acceptance criteria**');
+    out.push('');
+    for (const a of f.acceptanceCriteria) out.push(`- ${a}`);
+    out.push('');
+    out.push('**Fix plan**');
+    out.push('');
+    out.push(`- Agent-executable: **${f.fixPlan.agentExecutable ? 'yes' : 'no'}**${f.fixPlan.agentExecutable ? '' : ` — ${esc(f.fixPlan.notAgentExecutableReason ?? 'no reason recorded')}`}`);
+    out.push(`- Strategy: ${esc(f.fixPlan.strategy)}`);
+    out.push(`- Risk: ${f.fixPlan.risk} · estimated diff: ${esc(f.fixPlan.estimatedDiffSize)}`);
+    if (f.fixPlan.files.length > 0) {
+      out.push('- Files:');
+      for (const file of f.fixPlan.files.slice(0, 8)) out.push(`  - \`${file.path}\` — ${esc(file.change)}`);
+    }
+    if (f.fixPlan.acceptanceTests.length > 0) {
+      out.push('- Tests to add:');
+      for (const t of f.fixPlan.acceptanceTests) out.push(`  - \`${t.path}\` — ${esc(t.description)}`);
+    }
+    out.push('');
+    out.push('</details>');
+    out.push('');
+  }
+
+  out.push('<details><summary>Standards and context</summary>');
   out.push('');
   out.push(`**Standards mapping:** ${esc(f.standardMapping)}`);
   out.push('');
-  out.push('**Recommendation**');
+  out.push(`**Labels:** ${f.suggestedLabels.map((l) => `\`${l}\``).join(' ')}`);
   out.push('');
-  out.push(f.recommendation);
-  out.push('');
-  out.push('**Acceptance criteria**');
-  out.push('');
-  for (const a of f.acceptanceCriteria) out.push(`- ${a}`);
-  out.push('');
-
-  out.push('**Fix plan**');
-  out.push('');
-  out.push(`- Agent-executable: **${f.fixPlan.agentExecutable ? 'yes' : 'no'}**${f.fixPlan.agentExecutable ? '' : ` — ${esc(f.fixPlan.notAgentExecutableReason ?? 'no reason recorded')}`}`);
-  out.push(`- Strategy: ${esc(f.fixPlan.strategy)}`);
-  out.push(`- Risk: ${f.fixPlan.risk} · estimated diff: ${esc(f.fixPlan.estimatedDiffSize)}`);
-  if (f.fixPlan.files.length > 0) {
-    out.push('- Files:');
-    for (const file of f.fixPlan.files.slice(0, 8)) out.push(`  - \`${file.path}\` — ${esc(file.change)}`);
-  }
-  if (f.fixPlan.acceptanceTests.length > 0) {
-    out.push('- Tests to add:');
-    for (const t of f.fixPlan.acceptanceTests) out.push(`  - \`${t.path}\` — ${esc(t.description)}`);
-  }
-  out.push('');
-
   if (f.notes && f.notes.length > 0) {
     out.push('**Notes**');
     out.push('');
     for (const n of f.notes) out.push(`- ${esc(n)}`);
     out.push('');
   }
-
   if (f.dependenciesRelated.length > 0) {
     out.push(`**Related:** ${f.dependenciesRelated.join(', ')}`);
     out.push('');
   }
+  out.push('</details>');
+  out.push('');
   out.push('---');
   out.push('');
   return out.join('\n');
@@ -501,15 +573,6 @@ export function renderCoverage(ctx: ScanContext, cov: CoverageReport): string {
   out.push(`- **Commit:** ${ctx.recon.commitSha}`);
   out.push('');
   return `${out.join('\n')}\n`;
-}
-
-function bySeverity(a: Finding, b: Finding): number {
-  return SEVERITY_ORDER.indexOf(a.severity) - SEVERITY_ORDER.indexOf(b.severity) || b.confidence - a.confidence;
-}
-
-function repoName(ctx: ScanContext): string {
-  const fromUrl = /([^/]+?)(?:\.git)?$/.exec(ctx.recon.repoUrl)?.[1];
-  return fromUrl && fromUrl !== 'unknown' ? fromUrl : (ctx.root.split('/').pop() ?? 'repository');
 }
 
 function esc(s: string): string {

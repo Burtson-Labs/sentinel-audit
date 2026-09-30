@@ -5,6 +5,40 @@ All notable changes to this project are documented here. Format loosely follows
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-09-30
+
+### A report you can read top-down
+
+- **REPORT.html is written on every run**, whatever `--format` says, and is
+  reorganised to answer first: the gate verdict and bottom line, counts by
+  verification status and by live severity (stacked bars with labelled
+  legends), the scores, and **Fix first**, the top five live findings ranked by
+  severity times verification confidence, so a proven High comes before an
+  unproven one. Then the findings as cards: severity, status, `file:line` links
+  (to GitHub at the scanned commit when the remote is GitHub), what the finding
+  means in plain language and the evidence, with the verification record, the
+  proof script and the command to re-run it, the fix plan and the standards
+  behind `<details>`. Refuted and triaged-out findings keep their own sections,
+  visually quieter. Filter by status and severity, sort by fix order, severity,
+  verification or id; printing expands everything.
+- **Burtson Icons** (icons.burtson.ai) replace the hand-copied Lucide paths,
+  including the shield set made for the verification statuses. They are embedded
+  by default, so the page still makes no network request. `--html-icons cdn`
+  loads them from `https://icons.burtson.ai/svg/<name>.svg` instead; a failed
+  load only removes decoration, since every icon sits next to its text label.
+- **The page carries a Content-Security-Policy**: `default-src 'none'`, the one
+  inline script pinned by hash, images only from `data:` (or the icon CDN). An
+  escaping bug could not run script or send data. Every value from the audited
+  repository or a model is escaped (now including `'`), and links built from
+  data (repository, file, commit, standard control) are only emitted for a
+  strictly parsed https URL.
+- **SUMMARY.md**: the digest alone (gate, counts, fix first). The GitHub Action
+  and the `init-workflow` template write it to the job summary instead of a bare
+  count table, and the action gains an `html` output.
+- **REPORT.md opens with the same summary**, then the findings; each finding's
+  verification, fix plan and standards sit in collapsible sections on GitHub.
+  Gate rule, legend and reconnaissance are collapsed under the summary.
+
 ## [0.2.3] - 2026-09-24
 
 - **The ESM entry-script check is no longer a path-traversal finding.**
