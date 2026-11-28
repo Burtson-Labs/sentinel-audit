@@ -9,6 +9,50 @@ All notable changes to this project are documented here. Format loosely follows
 
 ### Fixed
 
+- **False positives from real scans, fixed at the rule.** Each has a regression
+  test with the misfiring snippet and a positive control that still fires.
+  - `SEC-EVAL` no longer reads Playwright `page.$eval(` / `page.$$eval(` as `eval(`.
+  - `SEC-PATH-TRAVERSAL`: a bare `resolve(`/`join(` counts only when imported
+    from `path`/`node:path` (a Promise executor's `resolve({...})` is not path
+    construction); the is-main check is recognised with `realpathSync`, across
+    wrapped lines and through a variable; a site with a containment check nearby
+    and `process.argv` in a CLI script (`scripts/`, `tools/`, `bin/`, shebang)
+    are reported at Low.
+  - `SEC-TIMING-UNSAFE-COMPARE`: `token !== cache.token` and `old?.token === token`
+    (same field, nothing presented), pagination cursors (`cursor`, `pageToken`,
+    `nextToken`, `continuationToken`) and a `token` split from text are not
+    authenticators; a comparison in a React module is reported at Low unless a
+    side comes from a request or the environment. `provided !== process.env.API_KEY`
+    still reports High.
+  - `SEC-SSRF-FETCH` is server-side only: browser modules are skipped, a base URL
+    from `process.env`/`import.meta.env` plus a literal path is skipped, and a CLI
+    aimed by its own flags is reported at Low.
+  - `SEC-XSS-DANGEROUS-HTML`: a template literal with no `${` is a constant, and
+    `JSON.stringify(...).replace(/</g, ...)` (the JSON-LD guard) is reported at Low.
+  - `SEC-SIGNATURE-VERIFY-DISCARDED`: a bare call to a verifier the module
+    declares itself, whose body throws and returns no value, is not a discarded
+    boolean (covers a `gpg --verify` wrapper that checks the exit status).
+  - `SEC-TOKEN-WEBSTORAGE` skips a literal flag value (`'1'`, `'true'`, `'0'`);
+    `smoke`, `bench`, `__bench__`, `__eval__` directories and `*.smoke.*` files
+    count as test paths.
+  - `SEC-POSTMESSAGE-ORIGIN` credits `event.source === frame.contentWindow`
+    (the right check for a sandboxed `srcdoc` frame, whose origin is `"null"`).
+  - `SEC-UNAUTH-HANDLER`: a `:token`/`:key`/`:code`/`:nonce` route whose handler
+    looks the value up or checks expiry is a capability URL, reported at Medium.
+  - `SEC-HTTP-ENDPOINT`: `*.svc` (and `*.svc.cluster.local`) hosts are cluster-internal.
+  - Docker: `FROM ${BASE}` resolves an `ARG BASE=...@sha256:` default as pinned,
+    and `Dockerfile.dockerignore` is no longer parsed as a Dockerfile.
+  - CI: more gate commands are recognised (`node --test`, `dotnet format
+    --verify-no-changes`, `dotnet build -warnaserror`, `cargo deny`, `pip-audit`,
+    `cargo audit`, `dotnet list package --vulnerable`). A job calling a remote
+    reusable workflow is recorded (`WorkflowSummary.reusable`); a missing gate
+    that could live there is reported at Low with a note instead of "gates: none".
+    Unpinned `uses:` refs owned by the scanned repository's own owner (from the
+    `origin` remote, or `repoOwner`) are listed as first-party and do not raise
+    the third-party severity.
+- **Rule findings list every site.** `locations` carries up to 20 ranked sites
+  and the new `siteCount` the total, while the evidence string keeps its cap, so
+  a consumer that shows one location no longer "surfaces the next" after a fix.
 - **`FROM --platform=... image` is parsed as the image.** The flag was read as
   the image name, so a digest-pinned multi-platform base was reported unpinned.
 - **A local action that runs the Sentinel package counts as the Sentinel
