@@ -136,6 +136,23 @@ function assignedValue(name: string, masked: string): string | undefined {
   return re.exec(masked)?.[1]?.trim();
 }
 
+/**
+ * Initialisers that make `token` a word of text: a lexer/tokenizer piece, a
+ * word split from a line. `const token = parts[i].trim()` holds prose.
+ */
+const TEXT_VALUED = /\.split\s*\(|\.(?:trim|trimStart|trimEnd|toLowerCase|toUpperCase)\s*\(|\b(?:words?|lines?|parts|tokens|segments|chunks)\s*\[|\.match\s*\(|\bnext(?:Token|Word)\s*\(|\btokeni[sz]e/;
+
+/** Is this ambiguous `token` a piece of text (split from a line, iterated over words)? */
+export function textValued(identifier: string, masked: string): boolean {
+  for (const name of resolvableNames(identifier)) {
+    const value = assignedValue(name, masked);
+    if (value !== undefined && TEXT_VALUED.test(value)) return true;
+    const iterated = new RegExp(`\\b(?:const|let|var)\\s+${name}\\s+of\\s+([^)\\n]{0,160})`).exec(masked)?.[1];
+    if (iterated !== undefined && (TEXT_VALUED.test(iterated) || /\b(?:words|lines|parts|tokens|segments)\b/.test(iterated))) return true;
+  }
+  return false;
+}
+
 /** Is this operand an integer counter or a clock reading rather than a secret? */
 export function counterValued(identifier: string, masked: string): boolean {
   for (const name of resolvableNames(identifier)) {
@@ -277,7 +294,11 @@ export function classifyOperand(identifier: string, fileDoesCrypto = true, maske
   // `token` only counts when the file does crypto or the value looks
   // secret-derived — the gate CRYPTO_CONTEXT_TOKENS has always had, and which
   // this set was missing while producing the same class of false positive.
-  if (all.some((t) => AMBIGUOUS_KEYED_TOKENS.has(t) && counts(t)) && plausiblySecretValued(identifier, fileDoesCrypto, masked)) {
+  if (
+    all.some((t) => AMBIGUOUS_KEYED_TOKENS.has(t) && counts(t)) &&
+    plausiblySecretValued(identifier, fileDoesCrypto, masked) &&
+    !(masked !== undefined && textValued(identifier, masked))
+  ) {
     return 'keyed';
   }
   if (fileDoesCrypto && all.some((t) => CRYPTO_CONTEXT_TOKENS.has(t) && counts(t))) return 'keyed';
@@ -304,6 +325,52 @@ export function sameFieldComparison(left: string, right: string): boolean {
   // values are already in the process's hands, so nothing is being presented
   // for authentication — a real scan reported this as a High timing leak.
   return receiver(left) !== '' && receiver(left) === receiver(right);
+}
+
+/**
+ * Where a supplied credential arrives from: a request (header, cookie, query,
+ * body) or the process environment. A comparison against one of these is an
+ * authentication decision whatever the operands are called.
+ */
+const REQUEST_OR_ENV =
+  /\breq(?:uest)?\b|\bheaders?\b|getHeader|authorization|\bcookies?\b|process\s*\.\s*env|import\s*\.\s*meta\s*\.\s*env|Deno\s*\.\s*env/i;
+
+/** Does this operand, or the value it was assigned from, come from a request or the environment? */
+export function fromRequestOrEnv(identifier: string, masked: string): boolean {
+  if (REQUEST_OR_ENV.test(identifier)) return true;
+  return resolvableNames(identifier).some((name) => {
+    const value = assignedValue(name, masked);
+    return value !== undefined && REQUEST_OR_ENV.test(value);
+  });
+}
+
+/**
+ * `token !== cache.token`, `old.token === token`: a bare name against the same
+ * field on an object. In a memo or staleness check both values are already in
+ * the process's hands — nothing is presented for authentication. Limited to the
+ * ambiguous names (`token`, `signature`, `hash`): `apiKey !== config.apiKey` is
+ * how an API-key check is commonly written, so the strong credential words keep
+ * firing, and so does any operand read from a request or the environment.
+ */
+export function sameFieldBareComparison(left: string, right: string, masked: string): boolean {
+  if (left === right || left.includes('.') === right.includes('.')) return false;
+  const tail = (p: string): string => (p.split('.').pop() ?? p).toLowerCase();
+  if (tail(left) !== tail(right)) return false;
+  const tokens = wordTokens(tail(left));
+  const pairs = tokens.slice(0, -1).map((t, i) => t + tokens[i + 1]!);
+  if ([...tokens, ...pairs].some((t) => KEYED_TOKENS.has(t))) return false;
+  return !fromRequestOrEnv(left, masked) && !fromRequestOrEnv(right, masked);
+}
+
+/**
+ * Pagination cursors: `cursor.token`, `pageToken`, `nextToken`,
+ * `continuationToken`. Opaque, but handed to the client on purpose — comparing
+ * one decides which page comes next, not who the caller is.
+ */
+export function paginationOperand(identifier: string): boolean {
+  const tokens = wordTokens(identifier);
+  if (tokens.some((t) => t === 'cursor' || t === 'pagination' || t === 'continuation')) return true;
+  return tokens.some((t, i) => t === 'token' && i > 0 && /^(?:page|next|prev|previous|after|before|sync|resume)$/.test(tokens[i - 1]!));
 }
 
 /**
@@ -338,15 +405,17 @@ export function isKeyedDigest(identifier: string, masked: string): boolean {
 /** The identifier path immediately left of `at`, or '' when the operand is a literal/expression. */
 function operandBefore(masked: string, at: number): string {
   const slice = masked.slice(Math.max(0, at - 80), at);
-  const m = /([A-Za-z_$][\w$]*(?:\s*\.\s*[A-Za-z_$][\w$]*)*)\s*$/.exec(slice);
-  return m ? m[1]!.replace(/\s+/g, '') : '';
+  // `?.` is a member access too: `old?.token` must read as one operand, not as
+  // a bare `token` that then compares equal to the other side's name.
+  const m = /([A-Za-z_$][\w$]*(?:\s*\??\.\s*[A-Za-z_$][\w$]*)*)\s*$/.exec(slice);
+  return m ? m[1]!.replace(/\s+/g, '').replace(/\?\./g, '.') : '';
 }
 
 /** The identifier path immediately right of `at`, or '' when the operand is a literal/expression. */
 function operandAfter(masked: string, at: number): string {
   const slice = masked.slice(at, at + 80);
-  const m = /^\s*([A-Za-z_$][\w$]*(?:\s*\.\s*[A-Za-z_$][\w$]*)*)/.exec(slice);
-  return m ? m[1]!.replace(/\s+/g, '') : '';
+  const m = /^\s*([A-Za-z_$][\w$]*(?:\s*\??\.\s*[A-Za-z_$][\w$]*)*)/.exec(slice);
+  return m ? m[1]!.replace(/\s+/g, '').replace(/\?\./g, '.') : '';
 }
 
 // ---------------------------------------------------------------------------
@@ -385,6 +454,7 @@ export const timingUnsafeCompareRule: Rule = {
     // precisely the modules it exists to check.
     const guardLines = withoutImports(ctx.masked.code).split('\n');
     const fileDoesCrypto = CRYPTO_CONTEXT.test(ctx.masked.code);
+    const reactModule = /(?:from\s*|require\s*\(\s*)['"`](?:react|preact)(?:\/[\w-]+)?['"`]/.test(ctx.masked.codeAndValues);
     // The masked module is passed so an operand can be judged by how it is
     // *assigned*, not only by its name: `const token = ++tokenRef.current` is a
     // sequence number, and no name-only rule can tell.
@@ -412,6 +482,8 @@ export const timingUnsafeCompareRule: Rule = {
       // the comparison decides nothing an attacker could not already compute.
       if ([...wordTokens(left), ...wordTokens(right)].some((t) => SAME_ORIGIN_TOKENS.has(t))) continue;
       if (sameFieldComparison(left, right)) continue;
+      if (sameFieldBareComparison(left, right, ctx.masked.code)) continue;
+      if (paginationOperand(left) || paginationOperand(right)) continue;
       // `copiedToken === item.token` is transient UI feedback after a copy
       // action, not an authentication decision. Timing advice here would add
       // complexity without protecting a boundary.
@@ -430,13 +502,23 @@ export const timingUnsafeCompareRule: Rule = {
       // A length pre-check in front of timingSafeEqual is correct, not a finding.
       if (nearSafeCompare(m.line)) continue;
 
-      push(m.line, m.lineText, `\`${left} ${op} ${right}\` compares ${keyed ? 'an authenticator' : 'a keyed digest'} with a short-circuiting operator`, {
-        kind: 'equality',
-        operator: op,
-        operand: chosen[0],
-        keyed: keyed !== undefined,
-        inTest: ctx.isTest,
-      });
+      // A comparison in a React module runs in the visitor's browser over values
+      // the page already holds; there is no remote party timing it. Kept at Low,
+      // unless one side is read from a request header or the environment.
+      const browserUi = reactModule && !fromRequestOrEnv(left, ctx.masked.code) && !fromRequestOrEnv(right, ctx.masked.code);
+      push(
+        m.line,
+        m.lineText,
+        `\`${left} ${op} ${right}\` compares ${keyed ? 'an authenticator' : 'a keyed digest'} with a short-circuiting operator${browserUi ? ' — browser UI comparison in a React module, reported at Low' : ''}`,
+        {
+          kind: 'equality',
+          operator: op,
+          operand: chosen[0],
+          keyed: keyed !== undefined,
+          browserUi,
+          inTest: ctx.isTest,
+        },
+      );
     }
 
     // 2. Buffer comparisons, which short-circuit the same way.
@@ -469,6 +551,7 @@ export const timingUnsafeCompareRule: Rule = {
   severityFor: (hits) => {
     const live = hits.filter((h) => h.meta?.inTest !== true);
     if (live.length === 0) return 'Low';
+    if (live.every((h) => h.meta?.browserUi === true)) return 'Low';
     // A keyed digest compared loosely is the same defect as a signature
     // compared loosely; only name-derived uncertainty separates them.
     return live.some((h) => h.meta?.keyed === true) ? 'High' : 'Medium';
@@ -785,6 +868,10 @@ export const verifyResultDiscardedRule: Rule = {
       const statementEnd = after.search(/;|\n/);
       const call = statementEnd === -1 ? after : after.slice(0, statementEnd);
       if (/=>|\bfunction\b|\(\s*err/.test(call)) continue;
+      // A verifier this module declares itself, whose body throws on failure and
+      // returns no value (`async verify(sig) { … if (!ok) throw … }`), reports
+      // failure by throwing: calling it as a statement is the correct use.
+      if (throwingVerifierDeclared(m.match[1]!, ctx.masked.code)) continue;
       hits.push(hit(verifyResultDiscardedRule.id, ctx.file.path, m.line, excerpt(m.lineText), `${m.match[1]!}() is called as a statement, so its boolean result is discarded`, { kind: 'result-discarded', fn: m.match[1]!, inTest: ctx.isTest }));
     }
 
@@ -861,6 +948,47 @@ export const verifyResultDiscardedRule: Rule = {
     };
   },
 };
+
+/**
+ * Does this module declare `name` (function, method or arrow with a block body)
+ * with a body that throws and never returns a value? Such a verifier fails by
+ * throwing, so a bare-statement call is not a discarded boolean.
+ *
+ * The built-in primitives (`timingSafeEqual`, `constantTimeEqual`) are never
+ * excused: their contract is a boolean whatever a local wrapper does.
+ */
+export function throwingVerifierDeclared(name: string, maskedCode: string): boolean {
+  if (name === 'timingSafeEqual' || name === 'constantTimeEqual') return false;
+  const decl = new RegExp(
+    String.raw`(?:\bfunction\s*\*?\s*${name}\s*\(|^\s*(?:(?:public|private|protected|static|async|override)\s+)*${name}\s*\([^)]*\)\s*(?::[^{;=]+)?\{|\b(?:const|let|var)\s+${name}\s*(?::[^=]+)?=\s*(?:async\s+)?(?:function\b[^{]*|\([^)]*\)\s*(?::[^=]+)?=>\s*))`,
+    'gm',
+  );
+  for (const m of maskedCode.matchAll(decl)) {
+    const end = m.index + m[0].length;
+    const open = maskedCode.indexOf('{', end - 1);
+    if (open === -1) continue;
+    // An expression-bodied arrow has no block to read; a `;` before the brace
+    // means the match was a call or an overload signature, not a definition.
+    if (/=>\s*$/.test(m[0]) && open !== end) continue;
+    if (/;/.test(maskedCode.slice(end, open))) continue;
+    let depth = 0;
+    let close = -1;
+    for (let i = open; i < maskedCode.length; i += 1) {
+      if (maskedCode[i] === '{') depth += 1;
+      else if (maskedCode[i] === '}') {
+        depth -= 1;
+        if (depth === 0) {
+          close = i;
+          break;
+        }
+      }
+    }
+    if (close === -1) continue;
+    const body = maskedCode.slice(open + 1, close);
+    if (/\bthrow\b/.test(body) && !/\breturn\s+[^;\s}]/.test(body)) return true;
+  }
+  return false;
+}
 
 /**
  * Is the nearest enclosing function a *negative* predicate?
