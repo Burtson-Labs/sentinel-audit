@@ -1,22 +1,19 @@
 name: publish
 
-# Publishes @burtson-labs/sentinel-audit to npmjs on every push to main with the
-# organisation's NPM_TOKEN, on a GitHub-hosted runner. The other Burtson Labs
-# packages publish from the burtson-labs-runners pool; that pool does not serve
-# public repositories (the GitHub default for runner groups), and the first
-# publish after this repository went public sat queued for 24 hours and was
-# cancelled. Nothing here needs the pool: the secret is an organisation secret,
-# not a runner property. A version already on the registry is
-# skipped, so only a version bump in package.json publishes, and re-running is
-# safe.
+# Publishes @burtson-labs/sentinel-audit to npmjs on every push to main through
+# npm trusted publishing (GitHub OIDC, no token secret), on a GitHub-hosted
+# runner: npm accepts OIDC publishes from GitHub-hosted runners only, and the
+# burtson-labs-runners pool does not serve public repositories anyway. A version
+# already on the registry is skipped, so only a version bump in package.json
+# publishes, and re-running is safe.
+#
+# The package's npm settings must list this repository and publish.yml as its
+# trusted publisher (package -> Settings -> Trusted Publisher -> GitHub Actions).
 #
 # The shared reusable workflow (Burtson-Labs/actions build-push-pnpmjs-package)
 # pins Node 18. This package needs Node 22.6 or newer for its tests and its
-# proof runner, and `pnpm publish` runs them through prepublishOnly, so the same
-# steps are inlined here on Node 22 rather than called through.
-#
-# The token is injected by setup-node into a temporary npmrc under RUNNER_TEMP
-# and read only by the publish step; it is never written into the checkout.
+# proof runner, so the same steps are inlined here on Node 22 rather than called
+# through.
 
 on:
   push:
@@ -25,6 +22,7 @@ on:
 
 permissions:
   contents: read
+  id-token: write # npm trusted publishing (OIDC) and provenance
 
 concurrency:
   group: publish-${{ github.ref }}
@@ -64,6 +62,7 @@ jobs:
 
       - name: Publish
         if: steps.check.outputs.published == 'false'
-        run: npm publish --access public
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          # Trusted publishing needs npm 11.5.1 or newer; Node 22 ships npm 10.
+          npm install -g npm@^11.5.1
+          npm publish --access public
