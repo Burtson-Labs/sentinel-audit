@@ -40,7 +40,7 @@ export function collectCi(root: string, workflowPaths: string[]): CiOutput {
   for (const rel of workflowPaths) {
     const text = readTextSafe(join(root, rel));
     if (text === null) continue;
-    const summary = summariseWorkflow(rel, text);
+    const summary = summariseWorkflow(rel, text, (uses) => localActionRunsSentinel(root, uses));
     workflows.push(summary);
 
     // line-accurate extras straight from the text, so they survive a parse failure
@@ -90,7 +90,23 @@ function describeGates(workflows: WorkflowSummary[]): string {
   return on.length > 0 ? on.join(', ') : 'none';
 }
 
-export function summariseWorkflow(file: string, text: string): WorkflowSummary {
+/**
+ * A local action (`uses: ./` or `uses: ./path`) whose action.yml runs the
+ * published Sentinel package is the Sentinel action under another name: the
+ * repository that ships the action tests it that way, and a fork or vendored
+ * copy does the same.
+ */
+function localActionRunsSentinel(root: string, uses: string): boolean {
+  if (!uses.startsWith('./')) return false;
+  const dir = join(root, uses.replace(/@.*$/, ''));
+  const text = readTextSafe(join(dir, 'action.yml')) ?? readTextSafe(join(dir, 'action.yaml'));
+  return text !== null && /@burtson-labs\/sentinel-audit\b/.test(text) && SENTINEL_SCAN_IN_ACTION.test(text);
+}
+
+/** The action's run script invokes the CLI's `scan` subcommand (directly or via an argv array). */
+const SENTINEL_SCAN_IN_ACTION = /\bsentinel(?:-audit)?(?:\[@\]\}"?|\s)+scan\b|\bscan\s+"?\$SENTINEL_PATH/;
+
+export function summariseWorkflow(file: string, text: string, isLocalSentinelAction?: (uses: string) => boolean): WorkflowSummary {
   const parsed = tryParseYaml(text);
   const gates: WorkflowSummary['gates'] = { test: false, lint: false, typecheck: false, audit: false, sast: false, secrets: false };
   const jobs: WorkflowSummary['jobs'] = [];
@@ -134,8 +150,10 @@ export function summariseWorkflow(file: string, text: string): WorkflowSummary {
             // The action's `args` input is where `--offline` would go, so it is
             // part of what the step runs.
             const withMap = step.with && typeof step.with === 'object' && !Array.isArray(step.with) ? (step.with as Record<string, YamlValue>) : undefined;
-            const actionArgs = uses && SENTINEL_ACTION.test(uses) && typeof withMap?.args === 'string' ? withMap.args : '';
-            const haystack = `${runCmd ?? ''}\n${uses ?? ''}\n${actionArgs}`;
+            const sentinelAction = !!uses && (SENTINEL_ACTION.test(uses) || (isLocalSentinelAction?.(uses) ?? false));
+            const actionArgs = sentinelAction && typeof withMap?.args === 'string' ? withMap.args : '';
+            // A local Sentinel action is marked the same way the published one is.
+            const haystack = `${runCmd ?? ''}\n${sentinelAction ? 'burtson-labs/sentinel-audit@local' : (uses ?? '')}\n${actionArgs}`;
             if (!softFail && !isSoftFailed(runCmd)) markGates(haystack, gates);
             else if (softFail && typeof step.id === 'string') deferred.set(step.id, haystack);
             if (runCmd) {

@@ -1,5 +1,5 @@
 import { describe, it, expect, afterAll } from 'vitest';
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { scan } from '../src/scan.js';
@@ -66,5 +66,39 @@ describe('CI gates', () => {
     const f = await gateFinding(root);
     expect(f?.title).toMatch(/test/);
     expect(f?.title).toMatch(/typecheck/);
+  });
+
+  it('counts a local action that runs the Sentinel package as the Sentinel action', () => {
+    const root = repo({
+      'action.yml': [
+        'name: Sentinel Audit',
+        'runs:',
+        '  using: composite',
+        '  steps:',
+        '    - shell: bash',
+        '      run: |',
+        '        sentinel=(npx --yes "@burtson-labs/sentinel-audit@${version}")',
+        '        "${sentinel[@]}" scan "$SENTINEL_PATH"',
+        '',
+      ].join('\n'),
+    });
+    const text = workflow('      - uses: ./\n');
+    const local = (uses: string) => uses === './' && existsSync(join(root, 'action.yml'));
+    const gates = summariseWorkflow('.github/workflows/v.yml', text, local).gates;
+    expect(gates.sast).toBe(true);
+    expect(gates.secrets).toBe(true);
+    expect(gates.audit).toBe(true);
+    // Without the resolver a bare `uses: ./` proves nothing.
+    expect(summariseWorkflow('.github/workflows/v.yml', text).gates.secrets).toBe(false);
+  });
+
+  it('resolves the local Sentinel action through a full scan', async () => {
+    const action = 'name: Sentinel Audit\nruns:\n  using: composite\n  steps:\n    - shell: bash\n      run: |\n        sentinel=(npx --yes "@burtson-labs/sentinel-audit@1")\n        "${sentinel[@]}" scan "$SENTINEL_PATH"\n';
+    const root = repo({
+      'action.yml': action,
+      'scripts/deploy.sh': '#!/usr/bin/env bash\nset -euo pipefail\necho deploy\n',
+      '.github/workflows/verify.yml': workflow('      - run: shellcheck scripts/*.sh\n      - uses: ./\n'),
+    });
+    expect(await gateFinding(root)).toBeUndefined();
   });
 });
