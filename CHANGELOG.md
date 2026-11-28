@@ -5,6 +5,19 @@ All notable changes to this project are documented here. Format loosely follows
 
 ## [Unreleased]
 
+### Fixed
+
+- **A local action that runs the Sentinel package counts as the Sentinel
+  gate.** A workflow step `uses: ./` (or `./path`) whose `action.yml` runs
+  `@burtson-labs/sentinel-audit` ... `scan` now marks the SAST, secret and
+  dependency-audit gates the same way `uses: Burtson-Labs/sentinel-audit@<ref>`
+  does. Sentinel's own CI self-scans through `uses: ./`, and the published
+  detector reported that its PR gate enforced neither SAST nor secrets.
+- Dev dependencies refreshed (vitest 4.1.12, vite 7.3.8, typescript-eslint
+  8.74.0, eslint 9.39.5) and `pnpm audit --audit-level=high` runs in CI.
+- A payload test pins that the HTML report links only `https://` URLs and
+  in-page anchors, whatever the repository or control URL holds.
+
 ## [0.3.0] - 2026-09-30
 
 ### A report you can read top-down

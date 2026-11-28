@@ -439,6 +439,17 @@ describe('renderers', () => {
     expect(html).toContain('&lt;script&gt;');
   });
 
+  it('html report links only https URLs, whatever the repository URL or control URL holds', () => {
+    for (const repoUrl of ['javascript:alert(1)', 'data:text/html,<b>x</b>', 'https://evil.example/"onmouseover="x', 'vbscript:msgbox(1)']) {
+      const nasty = finding({ standards: { ...finding().standards, controls: [{ id: 'C1', title: 't', url: 'javascript:alert(2)' }] } } as never);
+      const c0 = ctx({ recon: { ...ctx().recon, repoUrl } });
+      const html = renderHtml(c0, [nasty], profile, assessConfidence(c0, [nasty], profile));
+      const hrefs = [...html.matchAll(/href="([^"]*)"/g)].map((m) => m[1]!);
+      for (const h of hrefs) expect(h.startsWith('#') || h.startsWith('https://'), h).toBe(true);
+      expect(html).not.toMatch(/onmouseover="/);
+    }
+  });
+
   it('html report styles both colour schemes', () => {
     const c = assessConfidence(ctx(), [finding()], profile);
     const html = renderHtml(ctx(), [finding()], profile, c);
