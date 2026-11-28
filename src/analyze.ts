@@ -67,6 +67,8 @@ export interface CandidateFinding {
    * finding — see `isCredentialSensitiveRule`.
    */
   inTestCodeOnly?: boolean;
+  /** Total sites matched, when `locations` may be a subset. */
+  siteCount?: number;
 }
 
 export interface AnalyzeOptions {
@@ -77,6 +79,12 @@ export interface AnalyzeOptions {
   toolVersion: string;
   /** Cap on findings emitted per rule family (advisories mostly). */
   maxAdvisoryFindings?: number;
+  /**
+   * The scanned repository's owner (GitHub org or user), for telling first-party
+   * action references from third-party ones. Derived from the `origin` remote
+   * when omitted.
+   */
+  repoOwner?: string;
 }
 
 export interface AnalyzeResult {
@@ -90,7 +98,7 @@ export function analyze(ctx: ScanContext, repo: RuleRepoContext, options: Analyz
     ...candidatesFromRules(ctx),
     ...candidatesFromAdvisories(ctx, options.maxAdvisoryFindings ?? 12),
     ...candidatesFromSecrets(ctx),
-    ...candidatesFromCi(ctx),
+    ...candidatesFromCi(ctx, options.repoOwner ?? repoOwnerFromUrl(ctx.recon.repoUrl)),
     ...candidatesFromDocker(ctx),
     ...candidatesFromLicenses(ctx),
     ...candidatesFromHistory(ctx),
@@ -185,6 +193,7 @@ export function analyze(ctx: ScanContext, repo: RuleRepoContext, options: Analyz
       // `verification.state` and `verification.class` cannot disagree.
       verification: { ...verified.verification, state: status, class: statusClass(status) },
       locations: c.locations,
+      ...(c.siteCount !== undefined ? { siteCount: c.siteCount } : {}),
       standards: {
         profile: options.profile.id,
         controls,
@@ -235,6 +244,9 @@ function lower(s: Severity): Severity {
 // candidate builders
 // ---------------------------------------------------------------------------
 
+/** Locations listed per rule finding; the evidence string keeps its own, smaller cap. */
+const MAX_LOCATIONS = 20;
+
 function candidatesFromRules(ctx: ScanContext): CandidateFinding[] {
   const byRule = new Map<string, RuleHit[]>();
   for (const h of ctx.hits) {
@@ -284,7 +296,11 @@ function candidatesFromRules(ctx: ScanContext): CandidateFinding[] {
       claimType: rule.claimType,
       source: 'rule',
       hits: ranked,
-      locations: shown.map((h) => ({ file: h.file, startLine: h.line, endLine: h.endLine, excerpt: h.excerpt })),
+      // Every ranked site up to 20, not just the ones the evidence string cites:
+      // a consumer that shows one location at a time otherwise reports "fixed"
+      // and then surfaces the next site as if it were new.
+      locations: ranked.slice(0, MAX_LOCATIONS).map((h) => ({ file: h.file, startLine: h.line, endLine: h.endLine, excerpt: h.excerpt })),
+      siteCount: ranked.length,
       inTestCodeOnly: testOnlyFinding,
       triage: testOnlyFinding
         ? {
@@ -686,7 +702,13 @@ function candidatesFromSecrets(ctx: ScanContext): CandidateFinding[] {
   return out;
 }
 
-function candidatesFromCi(ctx: ScanContext): CandidateFinding[] {
+/** `github.com/<owner>/…` from an https or ssh remote URL. */
+export function repoOwnerFromUrl(url: string | undefined): string | undefined {
+  if (!url) return undefined;
+  return /github\.com[:/]+([^/\s]+)\/[^/\s]+/i.exec(url)?.[1];
+}
+
+export function candidatesFromCi(ctx: ScanContext, repoOwner?: string): CandidateFinding[] {
   const out: CandidateFinding[] = [];
   const { workflows, unpinnedActions, riskyTriggers } = ctx.ci;
 
@@ -702,17 +724,30 @@ function candidatesFromCi(ctx: ScanContext): CandidateFinding[] {
 
   if (missing.length > 0) {
     const securityGatesMissing = missing.filter((m) => m === 'audit' || m === 'sast' || m === 'secrets');
+    // A remote reusable workflow is not read, so a gate it runs cannot be seen.
+    // The finding stays, at Low, and says where the missing gate might be.
+    const unexamined = Array.from(new Set(workflows.flatMap((w) => (w.reusable ?? []).filter((u) => !u.startsWith('./')))));
+    const gateList = (w: (typeof workflows)[number]): string => {
+      const on = Object.entries(w.gates).filter(([, v]) => v).map(([k]) => k).join(',');
+      const remote = (w.reusable ?? []).filter((u) => !u.startsWith('./'));
+      if (on) return on;
+      return remote.length > 0 ? `none in this file — calls reusable workflow(s) ${remote.join(', ')}, not examined` : 'none';
+    };
     out.push({
       ruleId: 'CI-NO-SECURITY-GATE',
       title: hasAnyWorkflow
         ? `PR gate does not enforce: ${missing.join(', ')}`
         : 'No CI workflows: nothing is enforced automatically',
       type: 'CI-CD',
-      severity: securityGatesMissing.length >= 2 ? 'Medium' : 'Low',
+      severity: securityGatesMissing.length >= 2 && unexamined.length === 0 ? 'Medium' : 'Low',
       area: 'CI-CD',
       labels: ['ci-cd', 'standards', ...(securityGatesMissing.length > 0 ? ['security'] : [])],
       evidence: hasAnyWorkflow
-        ? `${workflows.map((w) => `${w.file} (triggers: ${w.triggers.join('/') || 'none'}; gates: ${Object.entries(w.gates).filter(([, v]) => v).map(([k]) => k).join(',') || 'none'})`).join('; ')}`
+        ? `${workflows.map((w) => `${w.file} (triggers: ${w.triggers.join('/') || 'none'}; gates: ${gateList(w)})`).join('; ')}${
+            unexamined.length > 0
+              ? `. The missing gate(s) may run inside reusable workflow(s) that were not examined: ${unexamined.join(', ')} — reported at Low until confirmed`
+              : ''
+          }`
         : '.github/workflows — no workflow files found',
       why:
         'A standard that is configured but not enforced is a preference. Without a blocking check, the first pull request under time pressure sets the real standard, and dependency/secret exposure is found by chance rather than by the pipeline.',
@@ -732,7 +767,7 @@ function candidatesFromCi(ctx: ScanContext): CandidateFinding[] {
           line: 1,
           excerpt: `missing gates: ${missing.join(', ')}`,
           message: `no blocking step for ${missing.join(', ')}`,
-          meta: { missing: missing.join(','), workflowCount: workflows.length },
+          meta: { missing: missing.join(','), workflowCount: workflows.length, unexaminedReusable: unexamined.length },
         },
       ],
       locations: workflows.length > 0 ? workflows.map((w) => ({ file: w.file, startLine: 1 })) : [{ file: '.github/workflows', startLine: 1 }],
@@ -740,8 +775,23 @@ function candidatesFromCi(ctx: ScanContext): CandidateFinding[] {
   }
 
   if (unpinnedActions.length > 0) {
-    const thirdParty = unpinnedActions.filter((a) => !a.uses.startsWith('actions/') && !a.uses.startsWith('github/'));
-    const shown = (thirdParty.length > 0 ? thirdParty : unpinnedActions).slice(0, 8);
+    // An action (or reusable workflow) from the scanned repository's own owner is
+    // first-party: the same people control the tag and the pipeline. Listed
+    // separately and not counted toward the third-party severity.
+    const owner = repoOwner?.toLowerCase();
+    const firstParty = owner ? unpinnedActions.filter((a) => a.uses.split('/')[0]!.toLowerCase() === owner) : [];
+    const thirdParty = unpinnedActions.filter(
+      (a) => !a.uses.startsWith('actions/') && !a.uses.startsWith('github/') && !firstParty.includes(a),
+    );
+    const shown = (thirdParty.length > 0 ? thirdParty : unpinnedActions.filter((a) => !firstParty.includes(a))).slice(0, 8);
+    const firstPartyNote =
+      firstParty.length > 0
+        ? `${shown.length > 0 ? '; ' : ''}first-party (${owner}, reported at Low): ${firstParty
+            .slice(0, 8)
+            .map((a) => `${a.file}:${a.line} — uses: ${a.uses}`)
+            .join('; ')}${firstParty.length > 8 ? ` (+${firstParty.length - 8} more)` : ''}`
+        : '';
+    const listed = shown.length + Math.min(firstParty.length, 8);
     out.push({
       ruleId: 'CI-UNPINNED-ACTION',
       title: `${unpinnedActions.length} CI action reference(s) are not pinned to an immutable commit`,
@@ -749,7 +799,10 @@ function candidatesFromCi(ctx: ScanContext): CandidateFinding[] {
       severity: thirdParty.length > 0 ? 'Medium' : 'Low',
       area: 'CI-CD',
       labels: ['ci-cd', 'supply-chain'],
-      evidence: shown.map((a) => `${a.file}:${a.line} — uses: ${a.uses}`).join('; ') + (unpinnedActions.length > shown.length ? ` (+${unpinnedActions.length - shown.length} more)` : ''),
+      evidence:
+        shown.map((a) => `${a.file}:${a.line} — uses: ${a.uses}`).join('; ') +
+        (unpinnedActions.length - firstParty.length > shown.length ? ` (+${unpinnedActions.length - firstParty.length - shown.length} more)` : '') +
+        firstPartyNote,
       why:
         'A tag is a moving pointer. Whoever controls the action repository can change what a tag points at, and that code runs in your pipeline with your secrets. Pinning to a commit makes the supply chain reviewable; Dependabot can still propose updates.',
       recommendation: 'Pin third-party actions to a full commit SHA with the version in a trailing comment, and let automated updates propose SHA bumps.',
@@ -757,8 +810,15 @@ function candidatesFromCi(ctx: ScanContext): CandidateFinding[] {
       effort: 'S',
       claimType: 'factual',
       source: 'collector',
-      hits: shown.map((a) => ({ ruleId: 'CI-UNPINNED-ACTION', file: a.file, line: a.line, excerpt: `uses: ${a.uses}`, message: `unpinned action reference ${a.uses}` })),
-      locations: shown.map((a) => ({ file: a.file, startLine: a.line, excerpt: `uses: ${a.uses}` })),
+      hits: [...shown, ...firstParty.slice(0, 8)].map((a) => ({
+        ruleId: 'CI-UNPINNED-ACTION',
+        file: a.file,
+        line: a.line,
+        excerpt: `uses: ${a.uses}`,
+        message: `unpinned action reference ${a.uses}${firstParty.includes(a) ? ' (first-party)' : ''}`,
+        meta: { firstParty: firstParty.includes(a) },
+      })),
+      locations: [...shown, ...firstParty.slice(0, 8)].slice(0, listed).map((a) => ({ file: a.file, startLine: a.line, excerpt: `uses: ${a.uses}` })),
     });
   }
 

@@ -237,6 +237,12 @@ export interface Finding {
   status: FindingStatus;
   verification: Verification;
   locations: CodeLocation[];
+  /**
+   * Total sites the rule matched. `locations` lists up to 20 of them (the
+   * evidence string still cites at most the rule's cap), so fixing one site does
+   * not merely surface the next one.
+   */
+  siteCount?: number;
   standards: StandardsMapping;
   fixPlan: FixPlan;
   /** Which layer produced the finding. */
@@ -422,6 +428,12 @@ export interface WorkflowSummary {
   jobs: Array<{ name: string; steps: WorkflowJobStep[] }>;
   /** Does any step actually *fail the build* on a quality/security signal? */
   gates: { test: boolean; lint: boolean; typecheck: boolean; audit: boolean; sast: boolean; secrets: boolean };
+  /**
+   * Reusable workflows called at job level (`uses: owner/repo/.github/workflows/x.yml@ref`
+   * or `./.github/workflows/x.yml`). A remote one is not examined, so a gate it
+   * runs is invisible to `gates`.
+   */
+  reusable?: string[];
   parseError?: string;
 }
 

@@ -27,6 +27,8 @@ export type OutputFormat = 'md' | 'html' | 'json' | 'sarif';
 
 export interface ScanOptions {
   repo: string;
+  /** The repository's owner, for first-party action references; derived from `origin` when omitted. */
+  repoOwner?: string;
   outDir: string;
   profile: string;
   formats: OutputFormat[];
@@ -156,6 +158,7 @@ export async function scan(options: ScanOptions): Promise<ScanResult> {
     proofsEnabled: sandbox.kind !== 'off',
     sandbox,
     toolVersion: TOOL_VERSION,
+    repoOwner: options.repoOwner,
   });
   let findings = analysis.findings;
 

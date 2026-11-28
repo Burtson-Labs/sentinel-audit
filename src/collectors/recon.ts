@@ -152,8 +152,10 @@ export function collectRecon(root: string): ReconOutput {
     .filter((f) => /^\.github\/workflows\/.+\.(ya?ml)$/.test(f.path))
     .map((f) => f.path)
     .sort();
+  // `Dockerfile.dockerignore` is the per-Dockerfile ignore file BuildKit reads,
+  // not a Dockerfile: parsing it reported a "base image" from an ignore pattern.
   const dockerfiles = files
-    .filter((f) => /(^|\/)(Dockerfile|Containerfile)([.\w-]*)$/i.test(f.path))
+    .filter((f) => /(^|\/)(Dockerfile|Containerfile)([.\w-]*)$/i.test(f.path) && !/\.dockerignore$/i.test(f.path))
     .map((f) => f.path)
     .sort();
 

@@ -52,6 +52,9 @@ export function analyseDockerfile(file: string, text: string): DockerResult['fil
   interface Stage { alias: string | null; userLine: number | null; user: string | null; startLine: number }
   const stages: Stage[] = [];
   const stageAliases = new Set<string>();
+  // `ARG BASE=node:22@sha256:…` then `FROM ${BASE}`: the digest lives in the
+  // ARG default, so the FROM line alone reads as unpinned.
+  const argDefaults = new Map<string, string>();
 
   for (const [i, raw] of lines.entries()) {
     const line = raw.trim();
@@ -61,7 +64,7 @@ export function analyseDockerfile(file: string, text: string): DockerResult['fil
     // `FROM --platform=$BUILDPLATFORM image AS x`: flags come before the image.
     const from = /^FROM\s+(?:--[a-z-]+=\S+\s+)*(\S+)(?:\s+AS\s+(\S+))?/i.exec(line);
     if (from?.[1]) {
-      const image = from[1];
+      const image = from[1].replace(/\$\{?([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}?/g, (ref, name: string, fallback?: string) => argDefaults.get(name) ?? fallback ?? ref);
       const alias = from[2] ?? null;
       if (alias) stageAliases.add(alias.toLowerCase());
       // a FROM that references an earlier stage is not an external base image
@@ -82,6 +85,9 @@ export function analyseDockerfile(file: string, text: string): DockerResult['fil
       }
       continue;
     }
+
+    const argDefault = /^ARG\s+([A-Za-z_][A-Za-z0-9_]*)=(?:"([^"]*)"|'([^']*)'|(\S+))/i.exec(line);
+    if (argDefault?.[1]) argDefaults.set(argDefault[1], argDefault[2] ?? argDefault[3] ?? argDefault[4] ?? '');
 
     const arg = /^(?:ARG|ENV)\s+([A-Za-z_][A-Za-z0-9_]*)\s*=?/i.exec(line);
     // OAuth TOKEN_URL / AUTH_URL values are public endpoint locations, not

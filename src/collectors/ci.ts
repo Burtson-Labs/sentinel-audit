@@ -12,10 +12,10 @@ import type { CiResult, CollectorRun, WorkflowJobStep, WorkflowSummary } from '.
  */
 
 const GATE_PATTERNS: Record<keyof WorkflowSummary['gates'], RegExp> = {
-  test: /\b(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?test\b|\bvitest\b|\bjest\b|\bmocha\b|\bplaywright test\b|\bgo test\b|\bpytest\b|\bdotnet test\b|\bcargo test\b/,
-  lint: /\b(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?lint\b|\beslint\b|\bbiome (?:check|lint)\b|\bruff\b|\bgolangci-lint\b|\bclippy\b|\bshellcheck\b|\bhadolint\b|\bactionlint\b|\byamllint\b|\bkubeconform\b|\bkube-linter\b/,
+  test: /\b(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?test\b|\bvitest\b|\bjest\b|\bmocha\b|\bplaywright test\b|\bnode\s+(?:[-\w=]+\s+)*--test\b|\bgo test\b|\bpytest\b|\bdotnet test\b|\bcargo test\b/,
+  lint: /\b(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?lint\b|\beslint\b|\bbiome (?:check|lint)\b|\bruff\b|\bgolangci-lint\b|\bclippy\b|\bcargo deny\b|\bdotnet format\b[^\n]*--verify-no-changes|\bdotnet build\b[^\n]*-warnaserror|\bshellcheck\b|\bhadolint\b|\bactionlint\b|\byamllint\b|\bkubeconform\b|\bkube-linter\b/i,
   typecheck: /\btsc\b|\b(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?typecheck\b|\bmypy\b|\bpyright\b/,
-  audit: /\b(?:npm|pnpm|yarn)\s+audit\b|\bsnyk\b|\bosv-scanner\b|\btrivy\b|\bgrype\b|\bdependency-review-action\b|\bdependabot\b/,
+  audit: /\b(?:npm|pnpm|yarn|bun)\s+audit\b|\bpip-audit\b|\bcargo (?:audit|deny)\b|\bdotnet list\b[^\n]*\bpackage\b[^\n]*--vulnerable|\bsnyk\b|\bosv-scanner\b|\btrivy\b|\bgrype\b|\bdependency-review-action\b|\bdependabot\b/,
   sast: /\bcodeql\b|\bsemgrep\b|\bsonar(?:cloud|qube)?\b|\bbandit\b(?!\s*-)|\bbrakeman\b|\bgosec\b|\bsentinel scan\b|\bsentinel-audit\b/i,
   secrets: /\bgitleaks\b|\btrufflehog\b|\bdetect-secrets\b|\bggshield\b/i,
 };
@@ -110,6 +110,7 @@ export function summariseWorkflow(file: string, text: string, isLocalSentinelAct
   const parsed = tryParseYaml(text);
   const gates: WorkflowSummary['gates'] = { test: false, lint: false, typecheck: false, audit: false, sast: false, secrets: false };
   const jobs: WorkflowSummary['jobs'] = [];
+  const reusable: string[] = [];
   let name = file.split('/').pop() ?? file;
   let triggers: string[] = [];
   let permissions: string | null = null;
@@ -126,6 +127,9 @@ export function summariseWorkflow(file: string, text: string, isLocalSentinelAct
         const steps: WorkflowJobStep[] = [];
         if (jobVal && typeof jobVal === 'object' && !Array.isArray(jobVal)) {
           const job = jobVal as Record<string, YamlValue>;
+          // A job that calls a reusable workflow has no steps of its own; its
+          // gates live in the called file.
+          if (typeof job.uses === 'string' && /\.github\/workflows\/[^@]+\.ya?ml(?:@|$)/.test(job.uses)) reusable.push(job.uses);
           const stepList = Array.isArray(job.steps) ? job.steps : [];
           // A `continue-on-error: true` step is not a gate on its own, but the
           // idiom "let the scan finish so its report uploads, then fail on its
@@ -174,6 +178,8 @@ export function summariseWorkflow(file: string, text: string, isLocalSentinelAct
   // "no gates" merely because our parser gave up. Parse failure is reported.
   if (parsed.error || jobs.length === 0) {
     for (const line of text.split('\n')) {
+      const called = /^\s+uses:\s*['"]?([^'"\s#]*\.github\/workflows\/[^'"\s#]+)/.exec(line)?.[1];
+      if (called && !reusable.includes(called)) reusable.push(called);
       if (/continue-on-error:\s*true/.test(line)) continue;
       if (isSoftFailed(line)) continue;
       markGates(line, gates);
@@ -187,6 +193,7 @@ export function summariseWorkflow(file: string, text: string, isLocalSentinelAct
     permissions,
     jobs,
     gates,
+    reusable,
     parseError: parsed.error,
   };
 }
