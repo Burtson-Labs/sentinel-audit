@@ -4,6 +4,7 @@ import { LOOPBACK_OR_RESERVED as LOOPBACK_OR_RESERVED_HOST } from '../util/hosts
 import { publishableKeyMatch } from '../collectors/secrets.js';
 import type { RuleHit } from '../types.js';
 import { hit, JS_TS, type Rule, type RuleFileContext } from './types.js';
+import { configuredDestination, constantTemplate, isBrowserModule, isCliScript, isMainModuleCheck, namesImportedFromPath } from './context.js';
 
 /**
  * Security rules for JS/TS.
@@ -93,21 +94,33 @@ export const dangerousHtmlRule: Rule = {
         // argument means a constant: not a finding.
         const isLiteral = argRaw.length === 0 || /^['"`]\s*['"`]$/.test(argRaw);
         if (isLiteral) continue;
-        const sanitised = /sanit|purify|DOMPurify|escapeHtml|clean\(/i.test(m.lineText);
+        // A template literal with no `${` is a constant too, however many lines
+        // it spans — the capture above stops at the first newline, so a
+        // multi-line markup constant used to read as non-literal content.
+        if (argRaw.startsWith('`') && constantTemplate(ctx.src, m.index + m.match[0].indexOf(argRaw))) continue;
+        const region = `${m.lineText}\n${ctx.src.slice(m.index, m.index + m.match[0].length)}`;
+        // `JSON.stringify(data).replace(/</g, '\\u003c')` is the standard JSON-LD
+        // script-injection guard: no `<` survives, so `</script>` cannot close
+        // the element. Treated as sanitised and reported at Low.
+        const jsonLdEscaped = /JSON\.stringify\s*\(/.test(region) && /\.replace\s*\(\s*\/<\/g/.test(region);
+        const sanitised = jsonLdEscaped || /sanit|purify|DOMPurify|escapeHtml|clean\(/i.test(m.lineText);
         hits.push(
           hit(
             dangerousHtmlRule.id,
             ctx.file.path,
             m.line,
             excerpt(m.lineText),
-            `${what} with non-literal content${sanitised ? ' (a sanitiser name appears on the same line — verify it covers this path)' : ''}`,
-            { sink: what, sanitiserNearby: sanitised, inTest: ctx.isTest },
+            jsonLdEscaped
+              ? `${what} with JSON.stringify output whose \`<\` is escaped (JSON-LD injection guard) — reported at Low`
+              : `${what} with non-literal content${sanitised ? ' (a sanitiser name appears on the same line — verify it covers this path)' : ''}`,
+            { sink: what, sanitiserNearby: sanitised, jsonLdEscaped, inTest: ctx.isTest },
           ),
         );
       }
     }
     return hits;
   },
+  severityFor: (hits) => (hits.every((h) => h.meta?.jsonLdEscaped === true) ? 'Low' : 'High'),
   fixPlan: (hits) => ({
     agentExecutable: false,
     strategy:
@@ -213,6 +226,13 @@ export const tokenWebStorageRule: Rule = {
       const keyExpression = `${keyFromSource} ${keyIdent}`;
       if (!TOKEN_KEY.test(keyExpression)) continue;
       if (/^(?:ui|theme|layout|pref|prefs|settings)/i.test(keyFromSource)) continue;
+      // `setItem('has-token-banner', '1')` stores a flag, not the credential its
+      // key mentions. The value literal is blanked in `masked`, so read it from
+      // the real line.
+      if (op === 'setItem') {
+        const value = /\.setItem\s*\(\s*(?:(['"`])[^'"`]*\1|[\w$.[\]]+)\s*,\s*(['"`])([^'"`]*)\2\s*\)/.exec(m.lineText)?.[3];
+        if (value !== undefined && /^(?:|0|1|true|false|yes|no|on|off|null|undefined)$/i.test(value.trim())) continue;
+      }
       // A long-lived bearer/refresh credential is the finding; a short-lived
       // protocol value (OIDC state, PKCE verifier, nonce) has to live in the
       // browser for the flow to work at all, so it is recorded at lower weight.
@@ -472,8 +492,6 @@ export const childProcessShellRule: Rule = {
   }),
 };
 
-const MAIN_MODULE_CHECK = /process\.argv\[1\][^;]{0,80}[!=]==?[^;]{0,80}import\.meta\.url|import\.meta\.url[^;]{0,80}[!=]==?[^;]{0,80}process\.argv\[1\]/;
-
 export const pathTraversalRule: Rule = {
   id: 'SEC-PATH-TRAVERSAL',
   title: 'Filesystem path built from caller-influenced input without confinement',
@@ -499,29 +517,47 @@ export const pathTraversalRule: Rule = {
     // named like a path module. `.join(` on anything else is Array.prototype.join
     // — `paths.slice(i, i + 5000).join('\n')` was reported as path construction
     // because the boundary before `join` did not exclude the dot.
-    const re = /(^|[^\w$.])(?:(?:[\w$]*[Pp]ath|posix|win32)\s*\.\s*)?(join|resolve)\s*\(([^)]{0,200})\)/g;
+    const re = /(^|[^\w$.])((?:[\w$]*[Pp]ath|posix|win32)\s*\.\s*)?(join|resolve)\s*\(([^)]{0,200})\)/g;
+    // A bare `resolve(` is a path call only when this module imports it from the
+    // path module. Otherwise it is a Promise executor's `resolve({ ... })`, which
+    // was reported as path construction whenever the line mentioned `input`.
+    const fromPath = namesImportedFromPath(ctx.masked.codeAndValues);
+    const cli = isCliScript(ctx.file.path, ctx.src);
     for (const m of matchCode(ctx.src, ctx.masked, re)) {
-      const args = m.match[3] ?? '';
+      const receiver = m.match[2] ?? '';
+      const fn = m.match[3]!;
+      if (receiver === '' && !fromPath.has(fn)) continue;
+      const args = m.match[4] ?? '';
       if (!USER_INPUT.test(args) && !USER_INPUT.test(m.lineText)) continue;
       // `resolve(process.argv[1]) === fileURLToPath(import.meta.url)` is the
       // ESM "am I the entry script" check: two strings compared, nothing opened.
-      if (MAIN_MODULE_CHECK.test(m.lineText)) continue;
+      if (isMainModuleCheck(ctx.src, m.index)) continue;
       const confined = /startsWith\(|realpath|isInside|withinRoot|assertInside|relative\(/i.test(
         ctx.src.slice(Math.max(0, m.index - 400), m.index + 400),
       );
+      // `process.argv` in a CLI script is the operator's own input: whoever can
+      // pass `../../etc/passwd` can already read it with `cat`. Kept, at Low.
+      const withoutArgv = (t: string): string => t.replace(/process\.argv(?:\[\d+\])?/g, ' ');
+      const operatorInput =
+        cli && /process\.argv/.test(`${args} ${m.lineText}`) && !USER_INPUT.test(withoutArgv(args)) && !USER_INPUT.test(withoutArgv(m.lineText));
       hits.push(
         hit(
           pathTraversalRule.id,
           ctx.file.path,
           m.line,
           excerpt(m.lineText),
-          `path.${m.match[2]} over caller-influenced input${confined ? ' (a containment check appears nearby — verify it runs on this path)' : ' with no containment check within 400 characters'}`,
-          { confinedNearby: confined, inTest: ctx.isTest },
+          operatorInput
+            ? `path.${fn} over process.argv in a CLI script — operator input, not a remote caller, so it is reported at Low`
+            : `path.${fn} over caller-influenced input${confined ? ' (a containment check appears nearby — verify it runs on this path; reported at Low)' : ' with no containment check within 400 characters'}`,
+          { confinedNearby: confined, operatorInput, inTest: ctx.isTest },
         ),
       );
     }
     return hits;
   },
+  // A nearby containment check or operator-only input lowers a site to Low; one
+  // unconfined, caller-influenced site keeps the finding High.
+  severityFor: (hits) => (hits.every((h) => h.meta?.confinedNearby === true || h.meta?.operatorInput === true) ? 'Low' : 'High'),
   fixPlan: (hits) => ({
     agentExecutable: true,
     strategy: 'Add one `resolveWithin(root, candidate)` helper that realpaths the root, resolves the candidate, rejects anything outside, and use it at every flagged site.',
@@ -559,6 +595,11 @@ export const ssrfFetchRule: Rule = {
   appliesTo: JS_TS,
   scan: (ctx) => {
     const hits: RuleHit[] = [];
+    // SSRF is a server-side class: a browser `fetch` runs on the visitor's
+    // machine with the visitor's network position, so there is nothing internal
+    // for the caller to reach that they could not reach directly.
+    if (isBrowserModule(ctx)) return hits;
+    const cli = isCliScript(ctx.file.path, ctx.src);
     const re = /\b(?:fetch|axios(?:\.(?:get|post|put|patch|delete|request))?|got|request|http\.get|https\.get|undici\.request)\s*\(\s*([^,)]{0,160})/g;
     for (const m of matchCode(ctx.src, ctx.masked, re)) {
       const arg = (m.match[1] ?? '').trim();
@@ -567,6 +608,16 @@ export const ssrfFetchRule: Rule = {
       const fromInput = USER_INPUT.test(m.lineText) || /\bbaseUrl\b|\bendpoint\b|\bhost\b|\btargetUrl\b|\burl\b/.test(arg);
       if (!dynamic && !lineHasTemplate) continue;
       if (!fromInput) continue;
+      // A base URL from build/deploy configuration plus a literal path is the
+      // operator choosing the destination, not the caller — unless request data
+      // also reaches the call in the same function.
+      const before = ctx.masked.code.slice(Math.max(0, m.index - 600), m.index);
+      const functionBody = before.slice(Math.max(before.lastIndexOf('function'), before.lastIndexOf('=>'), 0));
+      if (configuredDestination(ctx.src.slice(m.index, m.index + m.match[0].length + 160), ctx.masked.code) && !USER_INPUT.test(m.lineText) && !USER_INPUT.test(functionBody)) {
+        continue;
+      }
+      // A CLI pointed at a server with `--api <url>` is aimed by its operator.
+      const operatorInput = cli && /process\.argv|parseArgs|\bargv\b|--api|commander|yargs/.test(ctx.masked.codeAndValues);
       const guarded = /allowlist|allowList|whitelist|isPrivate|isLoopback|assertPublic|URL\(/i.test(
         ctx.src.slice(Math.max(0, m.index - 300), m.index + 200),
       );
@@ -576,13 +627,16 @@ export const ssrfFetchRule: Rule = {
           ctx.file.path,
           m.line,
           excerpt(m.lineText),
-          `outbound request with a computed destination${guarded ? ' (a guard appears nearby — verify it covers numeric encodings and redirects)' : ' and no visible destination guard'}`,
-          { guardedNearby: guarded, inTest: ctx.isTest },
+          operatorInput
+            ? 'outbound request in a CLI script whose destination comes from its own command-line flags — operator input, reported at Low'
+            : `outbound request with a computed destination${guarded ? ' (a guard appears nearby — verify it covers numeric encodings and redirects)' : ' and no visible destination guard'}`,
+          { guardedNearby: guarded, operatorInput, inTest: ctx.isTest },
         ),
       );
     }
     return hits;
   },
+  severityFor: (hits) => (hits.every((h) => h.meta?.operatorInput === true) ? 'Low' : 'Medium'),
   fixPlan: (hits) => ({
     agentExecutable: false,
     strategy: 'Add a destination validator used by every outbound call that can be influenced by a caller, covering numeric address encodings and redirect hops.',
@@ -724,7 +778,11 @@ export const evalRule: Rule = {
   appliesTo: JS_TS,
   scan: (ctx) => {
     const hits: RuleHit[] = [];
-    const re = /\beval\s*\(|\bnew\s+Function\s*\(|\bsetTimeout\s*\(\s*['"`]|\bsetInterval\s*\(\s*['"`]/g;
+    // `eval` must not follow `$`, `.` or a word character: Playwright's
+    // `page.$eval(` / `page.$$eval(` run a callback in the browser, and `$` is a
+    // non-word character, so `\beval` matched them. Only bare `eval(` and the
+    // global receivers (`window.eval(`, `globalThis.eval(`) are the real thing.
+    const re = /(?<![\w$.])eval\s*\(|\b(?:window|globalThis|self)\s*\.\s*eval\s*\(|\bnew\s+Function\s*\(|\bsetTimeout\s*\(\s*['"`]|\bsetInterval\s*\(\s*['"`]/g;
     for (const m of matchCode(ctx.src, ctx.masked, re)) {
       hits.push(hit(evalRule.id, ctx.file.path, m.line, excerpt(m.lineText), `dynamic evaluation construct: ${m.match[0].trim()}`, { inTest: ctx.isTest }));
     }
@@ -833,6 +891,17 @@ export const postMessageOriginRule: Rule = {
     for (const m of matchCode(ctx.src, withStrings, /addEventListener\s*\(\s*['"`]?message['"`]?\s*,/g)) {
       const window400 = ctx.src.slice(m.index, m.index + 600);
       if (/\.origin\b/.test(window400)) continue;
+      // `event.source === frame.contentWindow` identifies the sender by window
+      // identity. For a sandboxed `srcdoc` frame the origin is the string
+      // "null", so source identity is the correct check, not a missing one.
+      // `event.data.source === 'my-app'` is a payload field anyone can set, so
+      // only the event's own `.source` compared with a window reference counts.
+      if (
+        /\.source\s*[!=]==?\s*[\w$.?]*contentWindow\b|contentWindow\s*[!=]==?\s*[\w$]+\.source\b/.test(window400) ||
+        /\b(?:e|ev|evt|event|msg|messageEvent)\.source\s*[!=]==?\s*(?![\s'"`]|null\b|undefined\b)[\w$]/.test(window400)
+      ) {
+        continue;
+      }
       hits.push(hit(postMessageOriginRule.id, ctx.file.path, m.line, excerpt(m.lineText), 'message listener with no event.origin check in the following 600 characters', { kind: 'listener', inTest: ctx.isTest }));
     }
     for (const m of matchCode(ctx.src, withStrings, /postMessage\s*\(([^)]{0,200})\)/g)) {

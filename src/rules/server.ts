@@ -57,19 +57,29 @@ export const unauthHandlerRule: Rule = {
       if (AUTH_TOKEN.test(chain)) continue;
       if (globalGuard && globalGuard.index < m.index) continue;
       const publicByDesign = PUBLIC_BY_DESIGN.test(path);
+      // `/invite/:token` whose handler looks the token up and checks expiry is a
+      // capability URL: possession of the unguessable value *is* the credential.
+      // Still worth a look (entropy, expiry, single use), but not a Blocker.
+      const capabilityParam = /:(?:[\w]*(?:token|key|code|nonce))\b/i.exec(path)?.[0];
+      const body = ctx.src.slice(m.index, m.index + 600);
+      const capabilityToken =
+        capabilityParam !== undefined && /expiresAt|expires_at|expired|\.get\s*\(|\.delete\s*\(|\b410\b|findOne|findUnique/i.test(body);
       hits.push(
         hit(
           unauthHandlerRule.id,
           ctx.file.path,
           m.line,
           excerpt(m.lineText),
-          `${method.toUpperCase()} ${path || '/'} registered with no authentication token in its middleware chain${publicByDesign ? ' (path looks intentionally public)' : ''}`,
-          { method, route: path, publicByDesign, hasGlobalGuard: Boolean(globalGuard) },
+          capabilityToken
+            ? `${method.toUpperCase()} ${path} is a capability-token route: the handler looks up the ${capabilityParam} parameter and checks it, so possession of the token is the credential — confirm it is unguessable, expiring and single-use (reported at Medium)`
+            : `${method.toUpperCase()} ${path || '/'} registered with no authentication token in its middleware chain${publicByDesign ? ' (path looks intentionally public)' : ''}`,
+          { method, route: path, publicByDesign, capabilityToken, hasGlobalGuard: Boolean(globalGuard) },
         ),
       );
     }
     return hits;
   },
+  severityFor: (hits) => (hits.every((h) => h.meta?.capabilityToken === true) ? 'Medium' : 'Blocker'),
   fixPlan: (hits) => ({
     agentExecutable: false,
     strategy:

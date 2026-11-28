@@ -23,19 +23,20 @@
  *
  * Covers: directory segments (`test`, `tests`, `__tests__`, `spec`, `specs`,
  * `e2e`, `e2e-prod`, `integration-tests`, `cypress`, `playwright`, `fixtures`,
- * `__fixtures__`, `mocks`, `__mocks__`, `testdata`, `test-data`, `stubs`),
- * filename suffixes (`*.test.ts`, `*.spec.tsx`, `*_test.go`, `FooTest.java`,
+ * `__fixtures__`, `mocks`, `__mocks__`, `testdata`, `test-data`, `stubs`, and the
+ * harness directories `smoke`, `bench`, `__bench__`, `__eval__`), filename
+ * suffixes (`*.test.ts`, `*.spec.tsx`, `*.smoke.ts`, `*_test.go`, `FooTest.java`,
  * `*.fixture.ts`, `*.mock.js`), and conftest.py.
  */
 export const DEFAULT_TEST_PATH_PATTERNS: readonly string[] = [
   // directory segments, including dash/underscore-suffixed variants such as
   // `e2e-prod` and `integration-tests`
-  '(^|/)(__tests__|__fixtures__|__mocks__|__snapshots__)(/|$)',
-  '(^|/)(tests?|specs?|e2e|cypress|playwright|fixtures?|mocks?|stubs?|testdata|test[-_]data|test[-_]fixtures?|test[-_]helpers?)(/|$)',
+  '(^|/)(__tests__|__fixtures__|__mocks__|__snapshots__|__bench__|__eval__)(/|$)',
+  '(^|/)(tests?|specs?|e2e|smoke|bench|cypress|playwright|fixtures?|mocks?|stubs?|testdata|test[-_]data|test[-_]fixtures?|test[-_]helpers?)(/|$)',
   '(^|/)[a-z0-9]+[-_](tests?|specs?|e2e|fixtures?|mocks?)(/|$)',
   '(^|/)(tests?|specs?|e2e|fixtures?|mocks?)[-_][a-z0-9-]+(/|$)',
   // filename suffixes
-  '\\.(test|spec|fixture|fixtures|mock|mocks|stub|stubs)\\.[cm]?[jt]sx?$',
+  '\\.(test|spec|smoke|fixture|fixtures|mock|mocks|stub|stubs)\\.[cm]?[jt]sx?$',
   '\\.(test|spec)\\.(py|rb|go|rs|java|kt|cs|php)$',
   '_test\\.(go|py|rb|rs)$',
   '(^|/)test_[^/]+\\.py$',

@@ -15,9 +15,14 @@
  *
  * `example.com|org|net` are here because RFC 2606 reserves them for exactly this
  * purpose: a credential against one of them cannot be used against anything.
+ *
+ * Cluster-internal names count as loopback-equivalent: `api.ns.svc`,
+ * `api.ns.svc.cluster.local`, `*.internal`, `*.localdomain`, `*.local` resolve
+ * only inside the cluster or the LAN, where plaintext between pods is the
+ * service mesh's job, not the URL's.
  */
 export const LOOPBACK_OR_RESERVED =
-  /^(?:localhost|127(?:\.\d{1,3}){3}|0\.0\.0\.0|\[::1?\]|host\.docker\.internal|169\.254(?:\.\d{1,3}){2}|(?:[\w-]+\.)*(?:local|localhost|internal|test|invalid|localdomain)|(?:[\w-]+\.)*example\.(?:com|org|net))$/i;
+  /^(?:localhost|127(?:\.\d{1,3}){3}|0\.0\.0\.0|\[::1?\]|host\.docker\.internal|169\.254(?:\.\d{1,3}){2}|(?:[\w-]+\.)*(?:local|localhost|internal|test|invalid|localdomain|svc)|(?:[\w-]+\.)*example\.(?:com|org|net))$/i;
 
 export function isLoopbackOrReserved(host: string): boolean {
   return LOOPBACK_OR_RESERVED.test(host.trim());
