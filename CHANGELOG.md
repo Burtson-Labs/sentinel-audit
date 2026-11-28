@@ -5,6 +5,8 @@ All notable changes to this project are documented here. Format loosely follows
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-11-28
+
 ### Fixed
 
 - **A local action that runs the Sentinel package counts as the Sentinel
