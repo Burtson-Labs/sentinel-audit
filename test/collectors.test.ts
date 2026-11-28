@@ -368,6 +368,13 @@ describe('Dockerfile analysis', () => {
     expect(d.baseImages[0]!.pinned).toBe(true);
   });
 
+  it('reads the image after FROM flags such as --platform', () => {
+    const df = 'FROM --platform=$BUILDPLATFORM node:22@sha256:abc123 AS build\nFROM debian@sha256:def456\nCOPY --from=build /a /a\nUSER app\n';
+    const d = analyseDockerfile('Dockerfile', df);
+    expect(d.baseImages.map((b) => b.image)).toEqual(['node:22@sha256:abc123', 'debian@sha256:def456']);
+    expect(d.baseImages.every((b) => b.pinned)).toBe(true);
+  });
+
   it('flags credential-shaped build arguments', () => {
     const d = analyseDockerfile('Dockerfile', 'FROM node:22\nARG NPM_TOKEN\nENV API_SECRET=x\nUSER node\n');
     expect(d.secretsInArgs.map((s) => s.name)).toEqual(['NPM_TOKEN', 'API_SECRET']);

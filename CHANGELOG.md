@@ -9,6 +9,8 @@ All notable changes to this project are documented here. Format loosely follows
 
 ### Fixed
 
+- **`FROM --platform=... image` is parsed as the image.** The flag was read as
+  the image name, so a digest-pinned multi-platform base was reported unpinned.
 - **A local action that runs the Sentinel package counts as the Sentinel
   gate.** A workflow step `uses: ./` (or `./path`) whose `action.yml` runs
   `@burtson-labs/sentinel-audit` ... `scan` now marks the SAST, secret and

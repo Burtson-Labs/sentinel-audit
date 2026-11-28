@@ -58,7 +58,8 @@ export function analyseDockerfile(file: string, text: string): DockerResult['fil
     const lineNo = i + 1;
     if (line.length === 0 || line.startsWith('#')) continue;
 
-    const from = /^FROM\s+(\S+)(?:\s+AS\s+(\S+))?/i.exec(line);
+    // `FROM --platform=$BUILDPLATFORM image AS x`: flags come before the image.
+    const from = /^FROM\s+(?:--[a-z-]+=\S+\s+)*(\S+)(?:\s+AS\s+(\S+))?/i.exec(line);
     if (from?.[1]) {
       const image = from[1];
       const alias = from[2] ?? null;
